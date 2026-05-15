@@ -290,7 +290,7 @@ class DCTCompressorApp:
 
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title(f"DCT视觉无损图像压缩工具 v{self.VERSION}")
+        self.root.title(f"DCT VisuLoss v{self.VERSION}")
         self.root.geometry("1100x750")
         self.root.minsize(900, 600)
 
@@ -385,10 +385,10 @@ class DCTCompressorApp:
         title_frame = ttk.Frame(main_frame)
         title_frame.pack(fill=tk.X, pady=(0, 15))
 
-        ttk.Label(title_frame, text="DCT视觉无损图像压缩工具",
+        ttk.Label(title_frame, text="DCT VisuLoss",
                   style='Title.TLabel').pack(side=tk.LEFT)
         ttk.Label(title_frame,
-                  text="离散余弦变换 | 视觉无损",
+                  text="视觉无损图像压缩 | Visually Lossless Compression",
                   style='Subtitle.TLabel').pack(side=tk.LEFT, padx=(15, 0), pady=(5, 0))
 
         ttk.Label(title_frame, text=f"v{self.VERSION}",
@@ -948,7 +948,7 @@ def cli_compress(args):
         Path(input_path).parent / (Path(input_path).stem + '_compressed.jpg')
     )
 
-    print(f"\nDCT视觉无损图像压缩工具 v{DCTCompressorApp.VERSION}")
+    print(f"\nDCT VisuLoss v{DCTCompressorApp.VERSION}")
     print("=" * 40)
     print(f"输入文件: {input_path}")
     print(f"输出文件: {output_path}")
