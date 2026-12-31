@@ -33,6 +33,19 @@ import json
 #  DCT 压缩引擎
 # ============================================================
 
+def _psnr_chunked(img_a, img_b):
+    """分行计算 PSNR，避免大图整幅 float64 数组爆内存。"""
+    a = img_a.convert('RGB'); b = img_b.convert('RGB')
+    mh = min(a.height, b.height); mw = min(a.width, b.width)
+    sse = 0.0
+    for y0 in range(0, mh, 256):
+        y1 = min(y0 + 256, mh)
+        da = np.asarray(a.crop((0, y0, mw, y1)), dtype=np.float32)
+        db = np.asarray(b.crop((0, y0, mw, y1)), dtype=np.float32)
+        sse += float(np.sum((da - db) ** 2, dtype=np.float64))
+    mse = sse / (mh * mw * 3)
+    return 10 * math.log10(255.0 ** 2 / mse) if mse > 0 else float('inf')
+
 class DCTCompressor:
     """基于DCT的图像感知压缩引擎"""
 
@@ -241,14 +254,8 @@ class DCTCompressor:
         ratio = original_size / compressed_size if compressed_size > 0 else float('inf')
 
         # 计算PSNR (峰值信噪比)
-        img_out = np.array(Image.open(output_path).convert('RGB'))
-        img_in = np.array(img.resize((img_out.shape[1], img_out.shape[0])))
-
-        # 确保尺寸一致
-        min_h = min(img_in.shape[0], img_out.shape[0])
-        min_w = min(img_in.shape[1], img_out.shape[1])
-        mse = np.mean((img_in[:min_h, :min_w].astype(float) - img_out[:min_h, :min_w].astype(float)) ** 2)
-        psnr = 10 * math.log10(255.0 ** 2 / mse) if mse > 0 else float('inf')
+        out_img = Image.open(output_path)
+        psnr = _psnr_chunked(img.resize(out_img.size), out_img)
 
         return {
             'input': input_path,
@@ -317,12 +324,7 @@ class DCTCompressor:
             bg = Image.new('RGB', rgba.size, (255, 255, 255))
             bg.paste(rgba, mask=rgba.split()[-1])
             ref = bg
-        img_in = np.array(ref.convert('RGB'), dtype=float)
-        img_out = np.array(Image.open(output_path).convert('RGB'), dtype=float)
-        mh = min(img_in.shape[0], img_out.shape[0])
-        mw = min(img_in.shape[1], img_out.shape[1])
-        mse = np.mean((img_in[:mh, :mw] - img_out[:mh, :mw]) ** 2)
-        psnr = 10 * math.log10(255.0 ** 2 / mse) if mse > 0 else float('inf')
+        psnr = _psnr_chunked(ref, Image.open(output_path))
 
         return {
             'input': input_path, 'output': output_path,
