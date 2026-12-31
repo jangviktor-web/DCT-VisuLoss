@@ -18,7 +18,7 @@ from PySide6.QtGui import (QColor, QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-    QProgressBar, QPushButton, QScrollArea, QSlider, QStackedWidget,
+    QProgressBar, QPushButton, QScrollArea, QSizeGrip, QSlider, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 
@@ -360,11 +360,70 @@ class CompressWorker(QThread):
         self.finished_all.emit(self._cancelled)
 
 
+
+class TitleBar(QWidget):
+    """无边框窗口的自绘标题栏：拖动移动、双击最大化、最小/最大/关闭。"""
+
+    def __init__(self, window, parent=None):
+        super().__init__(parent)
+        self._win = window
+        self._drag_pos = None
+        self.setFixedHeight(40)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 0, 8, 0)
+        title = QLabel("<b>DCT VisuLoss</b>")
+        title.setStyleSheet("font-size:13px;color:#555;")
+        lay.addWidget(title)
+        lay.addStretch()
+        for text, slot, name in (("—", window.showMinimized, "winBtn"),
+                                 ("▢", self._toggle_max, "winBtn"),
+                                 ("✕", window.close, "winClose")):
+            btn = QPushButton(text)
+            btn.setObjectName(name)
+            btn.setFixedSize(42, 30)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(slot)
+            lay.addWidget(btn)
+        self.setStyleSheet(
+            "QPushButton#winBtn{border:none;background:transparent;color:#555;"
+            "font-size:13px;border-radius:6px;}"
+            "QPushButton#winBtn:hover{background:#eceef1;}"
+            "QPushButton#winClose{border:none;background:transparent;color:#555;"
+            "font-size:13px;border-radius:6px;}"
+            "QPushButton#winClose:hover{background:#e81123;color:#fff;}")
+
+    def _toggle_max(self):
+        if self._win.isMaximized():
+            self._win.showNormal()
+        else:
+            self._win.showMaximized()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and not self._win.isMaximized():
+            self._drag_pos = event.globalPosition().toPoint() - self._win.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self._win.move(event.globalPosition().toPoint() - self._drag_pos)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self._toggle_max()
+        super().mouseDoubleClickEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("DCT VisuLoss")
+        self.setWindowFlags(Qt.FramelessWindowHint)
         self.resize(1080, 760)
+        self.setMinimumSize(720, 540)
         self.setAcceptDrops(True)
         self.settings = Settings()
         self.queue = []            # list[QueueItem]
@@ -372,7 +431,19 @@ class MainWindow(QMainWindow):
         self._results = []
 
         self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
+        container = QWidget()
+        container.setObjectName("root")
+        vbox = QVBoxLayout(container)
+        vbox.setContentsMargins(0, 0, 0, 0)
+        vbox.setSpacing(0)
+        vbox.addWidget(TitleBar(self))
+        vbox.addWidget(self.stack, 1)
+        grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 0, 0)
+        grip_row.addStretch()
+        grip_row.addWidget(QSizeGrip(container))
+        vbox.addLayout(grip_row)
+        self.setCentralWidget(container)
         self.stack.addWidget(self._build_main_page())
         self.stack.addWidget(self._build_settings_page())
         self._sync_controls_from_settings()
