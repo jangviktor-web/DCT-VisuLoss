@@ -522,7 +522,9 @@ def recalc_chroma_aqf(aqf: float, max_aqf: float, satM: float, lmc: int) -> floa
 
 
 def compress_image(in_path: str, out_path: str, quality: int = 0,
-                   tile: int = 0, verbose: bool = False):
+                   tile: int = 0, verbose: bool = False,
+                   subsampling: str = '4:2:0', skip_highly_compressed: bool = True,
+                   exif: bytes = None, icc_profile: bytes = None):
     src = ImageOps.exif_transpose(Image.open(in_path))
     src.load()
     if src.mode in ("RGBA", "LA", "P"):
@@ -571,7 +573,7 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     hc = classify_highly_compressed(min_iq)
     if verbose:
         print(f"minIQSymbol = {min_iq}  ->  highly_compressed = {hc}")
-    if hc:
+    if hc and skip_highly_compressed:
         print("HIGHLY_COMPRESSED —— 源图已高度压缩，拒绝处理")
         return None
 
@@ -626,9 +628,14 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     if verbose:
         print(f"\nmaxAQF = {max_m:.2f}  最终亮度量化表 (自然序):", q_final[:16], "...")
 
+    save_kw = {}
+    if exif:
+        save_kw['exif'] = exif
+    if icc_profile:
+        save_kw['icc_profile'] = icc_profile
     src.convert("RGB").save(out_path, format="JPEG",
              qtables=[list(q_final), list(q_chroma_new)],
-             subsampling="4:2:0")
+             subsampling=subsampling, **save_kw)
     return aqf_map, q_final
 
 
