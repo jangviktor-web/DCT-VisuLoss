@@ -26,59 +26,38 @@ def _category(v):
 
 
 def _optimal_table(freq):
-    """JPEG Annex C 最优 Huffman 表：返回 (counts[16], symbols)。"""
-    freq = list(freq) + [1]  # 伪符号保证全 1 码不出现
-    n = len(freq)
-    codesize = [0] * n
-    others = [-1] * n
-    while True:
-        v1 = -1; m1 = None
-        for i in range(n):
-            if freq[i] and (m1 is None or freq[i] <= m1):
-                m1 = freq[i]; v1 = i
-        v2 = -1; m2 = None
-        for i in range(n):
-            if freq[i] and i != v1 and (m2 is None or freq[i] <= m2):
-                m2 = freq[i]; v2 = i
-        if v2 == -1:
-            break
-        freq[v1] += freq[v2]
-        freq[v2] = 0
-        codesize[v1] += 1
-        while others[v1] != -1:
-            v1 = others[v1]
-            codesize[v1] += 1
-        others[v1] = v2
-        codesize[v2] += 1
-        while others[v2] != -1:
-            v2 = others[v2]
-            codesize[v2] += 1
-    bits = [0] * 33
-    for i in range(n):
-        if codesize[i]:
-            bits[codesize[i]] += 1
-    for length in range(32, 16, -1):
-        while bits[length] > 0:
-            j = length - 1
-            while bits[j] == 0:
-                j -= 1
-            bits[length] -= 2
-            bits[length - 1] += 1
-            bits[j + 1] += 2
-            bits[j] -= 1
-    # 去掉伪符号占的码
-    for length in range(16, 0, -1):
-        if bits[length] > 0:
-            bits[length] -= 1
-            break
-    counts = bits[1:17]
+    """限长 16 的最优 Huffman 表（package-merge），返回 (counts[16], symbols)。
+
+    伪符号（频次 1）保证全 1 码不出现，生成后剔除。
+    """
+    freq = list(freq) + [1]
+    syms = [i for i, f in enumerate(freq) if f > 0]
+    if len(syms) == 1:
+        return [1] + [0] * 15, syms[:1]
+    # package-merge: 每层把相邻两两打包，与原符号合并排序
+    leaves = sorted((freq[i], (i,)) for i in syms)
+    cur = leaves
+    for _ in range(15):
+        packages = []
+        for k in range(0, len(cur) - 1, 2):
+            packages.append((cur[k][0] + cur[k + 1][0], cur[k][1] + cur[k + 1][1]))
+        cur = sorted(packages + leaves)
+    lengths = {i: 0 for i in syms}
+    for _, group in cur[:2 * len(syms) - 2]:
+        for i in group:
+            lengths[i] += 1
+    # 剔除伪符号（最后一个索引）
+    pseudo = len(freq) - 1
+    if pseudo in lengths:
+        del lengths[pseudo]
+    counts = [0] * 16
+    for ln in lengths.values():
+        counts[min(ln, 16) - 1] += 1
     symbols = []
     for length in range(1, 17):
-        for i in range(n - 1):
-            if codesize[i] == length:
+        for i in sorted(lengths):
+            if lengths[i] == length:
                 symbols.append(i)
-    # 限长调整后符号数与 counts 可能不一致，按 counts 截取/补齐顺序
-    symbols = symbols[:sum(counts)]
     return counts, symbols
 
 
