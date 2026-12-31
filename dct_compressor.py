@@ -22,7 +22,7 @@ import math
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-from PIL import Image, ImageTk, ImageFilter
+from PIL import Image, ImageTk, ImageFilter, ImageOps
 import numpy as np
 from pathlib import Path
 import time
@@ -170,7 +170,8 @@ class DCTCompressor:
 
         return lum_q, chrom_q
 
-    def compress_image(self, input_path, output_path, quality=75, use_perceptual=True):
+    def compress_image(self, input_path, output_path, quality=75, use_perceptual=True,
+                       mode='quality', smart_tier=0):
         """
         使用DCT感知压缩处理单张图片
 
@@ -183,8 +184,19 @@ class DCTCompressor:
         返回:
             dict: 压缩结果信息
         """
-        # 读取原图
-        img = Image.open(input_path).convert('RGB')
+        # 智能模式：逐块自适应量化，不用调质量滑杆
+        if mode == 'smart':
+            return self._compress_smart(input_path, output_path, smart_tier)
+
+        # 读取原图（按 EXIF 方向摆正，透明通道铺白底）
+        img = ImageOps.exif_transpose(Image.open(input_path))
+        if img.mode in ('RGBA', 'LA', 'P'):
+            img = img.convert('RGBA')
+            bg = Image.new('RGB', img.size, (255, 255, 255))
+            bg.paste(img, mask=img.split()[-1])
+            img = bg
+        else:
+            img = img.convert('RGB')
         original_size = os.path.getsize(input_path)
         w, h = img.size
 
@@ -194,19 +206,23 @@ class DCTCompressor:
         else:
             lum_q, chrom_q = self.quality_to_quantization(quality)
 
-        # 使用Pillow的JPEG编码器保存 (支持自定义量化表)
-        # Pillow的save方法会自动处理:
-        #   1. RGB -> YCbCr颜色空间转换
-        #   2. 色度子采样 (4:2:0)
-        #   3. 8x8 DCT变换
-        #   4. 使用我们提供的质量参数进行量化
-        #   5. Huffman熵编码
-
-        # 为了精确控制量化表, 我们通过quality参数控制
-        # Pillow内部会根据quality自动缩放量化表
-        img.save(output_path, 'JPEG', quality=quality, optimize=True, progressive=True)
+        # 感知模式把算好的量化表真正传给编码器；标准模式走 quality 缩放
+        if use_perceptual:
+            img.save(output_path, 'JPEG', optimize=True, progressive=True,
+                     subsampling='4:2:0',
+                     qtables=[lum_q.flatten().tolist(),
+                              chrom_q.flatten().tolist()])
+        else:
+            img.save(output_path, 'JPEG', quality=quality,
+                     optimize=True, progressive=True)
 
         compressed_size = os.path.getsize(output_path)
+        if compressed_size >= original_size and \
+                os.path.abspath(output_path) != os.path.abspath(input_path):
+            # 压完反而更大：保留原图副本，不做无用功
+            import shutil
+            shutil.copyfile(input_path, output_path)
+            compressed_size = original_size
         ratio = original_size / compressed_size if compressed_size > 0 else float('inf')
 
         # 计算PSNR (峰值信噪比)
@@ -228,13 +244,88 @@ class DCTCompressor:
             'reduction_pct': (1 - compressed_size / original_size) * 100 if original_size > 0 else 0,
             'psnr': psnr,
             'quality': quality,
+            'mode': mode,
+            'skipped': False,
             'dimensions': f'{w}x{h}',
             'lum_quant_avg': float(np.mean(lum_q)),
             'chrom_quant_max': int(np.max(chrom_q)),
         }
 
+    def _compress_smart(self, input_path, output_path, tier=0):
+        """智能模式：调用 adaptive_engine 逐块搜索量化强度。
+
+        tier: 0=均衡 1=强力 2=极致（数字越大压得越狠）
+        源图已高度压缩时引擎拒绝处理，此时原样复制并标记 skipped。
+        """
+        import shutil
+        import adaptive_engine
+
+        original_size = os.path.getsize(input_path)
+        with Image.open(input_path) as im:
+            w, h = ImageOps.exif_transpose(im).size
+
+        result = adaptive_engine.compress_image(
+            input_path, output_path, quality=int(tier))
+        if result is None:
+            shutil.copyfile(input_path, output_path)
+            return {
+                'input': input_path, 'output': output_path,
+                'original_size': original_size,
+                'compressed_size': original_size,
+                'ratio': 1.0, 'reduction_pct': 0.0, 'psnr': float('inf'),
+                'quality': None, 'mode': 'smart', 'skipped': True,
+                'dimensions': f'{w}x{h}',
+                'note': '源图已高度压缩，跳过',
+            }
+
+        aqf_map, _q_final = result
+        compressed_size = os.path.getsize(output_path)
+        if compressed_size >= original_size:
+            shutil.copyfile(input_path, output_path)
+            compressed_size = original_size
+
+        img_in = np.array(ImageOps.exif_transpose(
+            Image.open(input_path)).convert('RGB'), dtype=float)
+        img_out = np.array(Image.open(output_path).convert('RGB'), dtype=float)
+        mh = min(img_in.shape[0], img_out.shape[0])
+        mw = min(img_in.shape[1], img_out.shape[1])
+        mse = np.mean((img_in[:mh, :mw] - img_out[:mh, :mw]) ** 2)
+        psnr = 10 * math.log10(255.0 ** 2 / mse) if mse > 0 else float('inf')
+
+        return {
+            'input': input_path, 'output': output_path,
+            'original_size': original_size,
+            'compressed_size': compressed_size,
+            'ratio': original_size / compressed_size if compressed_size else float('inf'),
+            'reduction_pct': (1 - compressed_size / original_size) * 100,
+            'psnr': psnr, 'quality': None, 'mode': 'smart',
+            'skipped': False, 'dimensions': f'{w}x{h}',
+            'aqf_map': aqf_map,
+            'aqf_max': float(aqf_map.max()),
+            'aqf_mean': float(aqf_map.mean()),
+        }
+
+    @staticmethod
+    def save_aqf_heatmap(aqf_map, output_path, scale=16):
+        """把逐块量化强度画成热力图 PNG（越红压得越狠），方便看算法在想什么。"""
+        m = np.asarray(aqf_map, dtype=float)
+        lo, hi = float(m.min()), float(m.max())
+        t = (m - lo) / (hi - lo) if hi > lo else np.zeros_like(m)
+        # 蓝 -> 青 -> 黄 -> 红
+        stops = np.array([[40, 80, 200], [40, 200, 200],
+                          [240, 220, 80], [220, 60, 40]], dtype=float)
+        pos = t * (len(stops) - 1)
+        idx = np.minimum(pos.astype(int), len(stops) - 2)
+        frac = (pos - idx)[..., None]
+        rgb = (stops[idx] * (1 - frac) + stops[idx + 1] * frac).astype(np.uint8)
+        img = Image.fromarray(rgb).resize(
+            (rgb.shape[1] * scale, rgb.shape[0] * scale), Image.NEAREST)
+        img.save(output_path)
+        return output_path
+
     def batch_compress(self, input_paths, output_dir, quality=75,
-                       use_perceptual=True, callback=None):
+                       use_perceptual=True, callback=None,
+                       mode='quality', smart_tier=0):
         """
         批量压缩图片
 
@@ -255,7 +346,9 @@ class DCTCompressor:
             try:
                 filename = Path(path).stem + '_compressed.jpg'
                 output_path = os.path.join(output_dir, filename)
-                result = self.compress_image(path, output_path, quality, use_perceptual)
+                result = self.compress_image(path, output_path, quality,
+                                             use_perceptual, mode=mode,
+                                             smart_tier=smart_tier)
                 results.append(result)
                 if callback:
                     callback(i + 1, len(input_paths), result)
@@ -286,7 +379,7 @@ class DCTCompressor:
 class DCTCompressorApp:
     """DCT感知压缩器图形界面"""
 
-    VERSION = "1.0.0"
+    VERSION = "2.0.0"
 
     def __init__(self):
         self.root = tk.Tk()
@@ -314,6 +407,8 @@ class DCTCompressorApp:
         self.output_dir = ""
         self.quality_var = tk.IntVar(value=75)
         self.perceptual_var = tk.BooleanVar(value=True)
+        self.mode_var = tk.StringVar(value='smart')
+        self.tier_var = tk.IntVar(value=0)
         self.progress_var = tk.DoubleVar(value=0)
         self.is_processing = False
 
@@ -472,6 +567,24 @@ class DCTCompressorApp:
                                         fg=self.accent_color, font=('Microsoft YaHei UI', 10, 'bold'),
                                         bd=1, relief=tk.GROOVE, padx=10, pady=10)
         settings_frame.pack(fill=tk.X, pady=(0, 10))
+
+        # 模式切换：智能（逐块自适应）/ 质量滑杆
+        mode_frame = ttk.Frame(settings_frame)
+        mode_frame.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(mode_frame, text="压缩模式:").pack(side=tk.LEFT)
+        ttk.Radiobutton(mode_frame, text="智能模式 (推荐)",
+                        variable=self.mode_var, value='smart',
+                        command=self._on_mode_change).pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Radiobutton(mode_frame, text="质量模式",
+                        variable=self.mode_var, value='quality',
+                        command=self._on_mode_change).pack(side=tk.LEFT, padx=(10, 0))
+
+        tier_frame = ttk.Frame(settings_frame)
+        tier_frame.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(tier_frame, text="智能档位:").pack(side=tk.LEFT)
+        for val, label in [(0, "均衡"), (1, "强力"), (2, "极致")]:
+            ttk.Radiobutton(tier_frame, text=label, variable=self.tier_var,
+                            value=val).pack(side=tk.LEFT, padx=(10, 0))
 
         # 质量滑块
         quality_frame = ttk.Frame(settings_frame)
@@ -679,6 +792,15 @@ DCT视觉无损图像压缩工具
             self.output_dir = folder
             self.output_label.config(text=folder, foreground=self.success_color)
 
+    def _on_mode_change(self):
+        smart = self.mode_var.get() == 'smart'
+        state = 'disabled' if smart else 'normal'
+        self.quality_scale.config(state=state)
+        if smart:
+            self.quality_desc.config(text="智能模式: 逐块自动找刚好看不出损失的量化强度")
+        else:
+            self._on_quality_change(self.quality_var.get())
+
     def _on_quality_change(self, value):
         """质量滑块变化"""
         q = int(float(value))
@@ -773,6 +895,8 @@ DCT视觉无损图像压缩工具
         """压缩工作线程"""
         quality = self.quality_var.get()
         use_perc = self.perceptual_var.get()
+        mode = self.mode_var.get()
+        tier = self.tier_var.get()
         total = len(self.file_paths)
         total_original = 0
         total_compressed = 0
@@ -789,7 +913,9 @@ DCT视觉无损图像压缩工具
                     out_path = str(Path(path).parent / (Path(path).stem + '_compressed.jpg'))
 
                 # 执行压缩
-                result = self.compressor.compress_image(path, out_path, quality, use_perc)
+                result = self.compressor.compress_image(
+                    path, out_path, quality, use_perc,
+                    mode=mode, smart_tier=tier)
 
                 total_original += result['original_size']
                 total_compressed += result['compressed_size']
@@ -841,7 +967,7 @@ DCT视觉无损图像压缩工具
 ========
 
   处理文件数:     {len(self.file_paths)}
-  压缩模式:       {"感知优化" if self.perceptual_var.get() else "标准JPEG"}
+  压缩模式:       {"智能模式" if self.mode_var.get() == "smart" else ("感知优化" if self.perceptual_var.get() else "标准JPEG")}
   压缩质量:       {self.quality_var.get()}
 
   原始总大小:     {self._format_size(total_original)}
@@ -937,25 +1063,45 @@ def cli_compress(args):
     """命令行压缩接口"""
     compressor = DCTCompressor()
 
+    smart = '--smart' in args
+    heatmap = '--heatmap' in args
+    tier = 0
+    if '--tier' in args:
+        i = args.index('--tier')
+        tier = int(args[i + 1]) if i + 1 < len(args) else 0
+        args = args[:i] + args[i + 2:]
+    args = [a for a in args if a not in ('--smart', '--heatmap')]
+
     input_path = args[0] if args else None
     if not input_path or not os.path.exists(input_path):
         print("用法: python dct_compressor.py <图片路径> [质量(1-100)] [输出路径]")
+        print("      python dct_compressor.py --smart [--tier 0|1|2] [--heatmap] <图片路径> [输出路径]")
         print("示例: python dct_compressor.py photo.jpg 75 output.jpg")
+        print("      python dct_compressor.py --smart photo.jpg output.jpg")
         return
 
-    quality = int(args[1]) if len(args) > 1 else 75
-    output_path = args[2] if len(args) > 2 else str(
-        Path(input_path).parent / (Path(input_path).stem + '_compressed.jpg')
-    )
+    if smart:
+        quality = 75
+        output_path = args[1] if len(args) > 1 else str(
+            Path(input_path).parent / (Path(input_path).stem + '_compressed.jpg')
+        )
+    else:
+        quality = int(args[1]) if len(args) > 1 else 75
+        output_path = args[2] if len(args) > 2 else str(
+            Path(input_path).parent / (Path(input_path).stem + '_compressed.jpg')
+        )
 
     print(f"\nDCT VisuLoss v{DCTCompressorApp.VERSION}")
     print("=" * 40)
     print(f"输入文件: {input_path}")
     print(f"输出文件: {output_path}")
-    print(f"压缩质量: {quality}")
+    print(f"压缩模式: {'智能模式 档位' + str(tier) if smart else '质量 ' + str(quality)}")
     print()
 
-    result = compressor.compress_image(input_path, output_path, quality, use_perceptual=True)
+    result = compressor.compress_image(input_path, output_path, quality,
+                                       use_perceptual=True,
+                                       mode='smart' if smart else 'quality',
+                                       smart_tier=tier)
 
     print(f"压缩完成!")
     print(f"  原始大小: {result['original_size'] / 1024:.2f} KB")
@@ -963,6 +1109,12 @@ def cli_compress(args):
     print(f"  压缩率:   {result['ratio']:.2f}x")
     print(f"  节省:     {result['reduction_pct']:.1f}%")
     print(f"  PSNR:     {result['psnr']:.1f} dB")
+    if result.get('skipped'):
+        print(f"  说明:     {result.get('note', '已跳过')}")
+    if heatmap and result.get('aqf_map') is not None:
+        heat_path = str(Path(output_path).with_suffix('')) + '_aqf.png'
+        DCTCompressor.save_aqf_heatmap(result['aqf_map'], heat_path)
+        print(f"  热力图:   {heat_path}")
     print()
 
 
