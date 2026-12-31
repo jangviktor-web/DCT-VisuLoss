@@ -18,11 +18,13 @@ from PySide6.QtGui import (QColor, QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-    QProgressBar, QPushButton, QScrollArea, QSizeGrip, QSlider, QStackedWidget,
+    QComboBox, QMenu, QProgressBar, QPushButton, QScrollArea, QSizeGrip, QSlider,
+    QSpinBox, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 
 SUPPORTED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+from i18n import LANGS, tr
 TIER_NAMES = ["均衡", "强力", "极致"]
 
 STYLE = """
@@ -194,6 +196,11 @@ class Settings:
         "output_folder": "",
         "suffix": "_optimized",
         "open_folder_after": False,
+        "language": "zh",
+        "resize_mode": 0,
+        "resize_value": 1600,
+        "warn_replace": True,
+        "total_saved_bytes": 0,
     }
 
     def __init__(self):
@@ -279,9 +286,32 @@ def _compress_one(job):
     from dct_compressor import DCTCompressor
     tmp_fd, tmp_path = _tempfile.mkstemp(suffix=".jpg")
     os.close(tmp_fd)
+    input_path = src
     try:
+        if cfg.get("resize_mode", 0):
+            from PIL import Image as _Image
+            _im = _Image.open(src)
+            _im = _im.convert("RGB")
+            _w, _h = _im.size
+            _mode, _val = cfg["resize_mode"], cfg.get("resize_value", 1600)
+            _box = {1: (960, 720), 2: (1600, 1200), 3: (2592, 1944)}.get(_mode)
+            if _box:
+                _scale = min(_box[0] / _w, _box[1] / _h, 1.0)
+            elif _mode == 4:
+                _scale = min(_val / _w, 1.0)
+            elif _mode == 5:
+                _scale = min(_val / _h, 1.0)
+            elif _mode == 6:
+                _scale = min(_val / max(_w, _h), 1.0)
+            else:
+                _scale = min(_val / min(_w, _h), 1.0)
+            if _scale < 1.0:
+                _im = _im.resize((max(1, int(_w * _scale)), max(1, int(_h * _scale))))
+                _fd, input_path = _tempfile.mkstemp(suffix=".jpg")
+                os.close(_fd)
+                _im.save(input_path, quality=95)
         result = DCTCompressor().compress_image(
-            src, tmp_path,
+            input_path, tmp_path,
             quality=cfg["quality"],
             use_perceptual=cfg["perceptual"],
             mode=cfg["mode"],
@@ -469,10 +499,12 @@ class MainWindow(QMainWindow):
         lay.addLayout(top)
 
         headline = QLabel("照片变小，画质不变。")
+        self.headline_label = headline
         headline.setAlignment(Qt.AlignCenter)
         headline.setStyleSheet("font-size:32px;font-weight:700;margin-top:14px;")
         lay.addWidget(headline)
         sub = QLabel("智能逐块量化 · 本地处理 · 不上传任何照片")
+        self.sub_label = sub
         sub.setObjectName("subtitle")
         sub.setAlignment(Qt.AlignCenter)
         lay.addWidget(sub)
@@ -488,10 +520,12 @@ class MainWindow(QMainWindow):
         icon.setStyleSheet("font-size:44px;color:#5b8def;")
         dz.addWidget(icon)
         t = QLabel("拖入照片或文件夹")
+        self.drop_title = t
         t.setAlignment(Qt.AlignCenter)
         t.setStyleSheet("font-size:18px;")
         dz.addWidget(t)
         h = QLabel("或点击选择 · JPG / PNG / WebP / BMP / TIFF")
+        self.drop_hint = h
         h.setObjectName("hint")
         h.setAlignment(Qt.AlignCenter)
         dz.addWidget(h)
@@ -702,6 +736,36 @@ class MainWindow(QMainWindow):
             self.folder_row,
             self._setting_row("完成后打开输出文件夹", "", self.open_after_toggle),
         ]))
+        # 通用组：语言 / 尺寸 / 覆盖提醒
+        self.lang_seg = Segmented([name for _code, name in LANGS])
+        self.lang_seg.changed.connect(self._on_language_changed)
+        resize_box = QWidget()
+        rb = QHBoxLayout(resize_box)
+        rb.setContentsMargins(0, 0, 0, 0)
+        self.resize_combo = QComboBox()
+        self.resize_combo.addItems(tr(self.settings.get("language"), "resize_opts"))
+        self.resize_combo.currentIndexChanged.connect(
+            lambda i: self.settings.set("resize_mode", i))
+        self.resize_spin = QSpinBox()
+        self.resize_spin.setRange(16, 20000)
+        self.resize_spin.setSuffix(" px")
+        self.resize_spin.valueChanged.connect(
+            lambda v: self.settings.set("resize_value", v))
+        rb.addWidget(self.resize_combo)
+        rb.addWidget(self.resize_spin)
+        self.warn_toggle = Toggle()
+        self.warn_toggle.toggled.connect(
+            lambda v: self.settings.set("warn_replace", v))
+        lang = self.settings.get("language")
+        lay.addWidget(self._sec("通用"))
+        lay.addWidget(self._card([
+            self._setting_row(tr(lang, "language"), tr(lang, "language_desc"),
+                              self.lang_seg),
+            self._setting_row(tr(lang, "resize"), tr(lang, "resize_desc"),
+                              resize_box),
+            self._setting_row(tr(lang, "warn_replace"),
+                              tr(lang, "warn_replace_desc"), self.warn_toggle),
+        ]))
         lay.addStretch()
         scroll.setWidget(inner)
         outer.addWidget(scroll)
@@ -732,6 +796,12 @@ class MainWindow(QMainWindow):
         folder = s.get("output_folder")
         self.folder_label.setText(folder if folder else "未选择")
         self.open_after_toggle.setChecked(s.get("open_folder_after"))
+        codes = [c for c, _n in LANGS]
+        self.lang_seg.set_index(codes.index(s.get("language"))
+                                if s.get("language") in codes else 0)
+        self.resize_combo.setCurrentIndex(s.get("resize_mode"))
+        self.resize_spin.setValue(s.get("resize_value"))
+        self.warn_toggle.setChecked(s.get("warn_replace"))
         self._apply_mode_linkage()
         self._apply_output_linkage()
 
@@ -746,6 +816,24 @@ class MainWindow(QMainWindow):
         mode = self.settings.get("output_mode")
         self.suffix_row.setVisible(mode == "copy")
         self.folder_row.setVisible(mode == "folder")
+
+
+    def _on_language_changed(self, i):
+        code = LANGS[i][0]
+        self.settings.set("language", code)
+        self.headline_label.setText(tr(code, "headline"))
+        self.sub_label.setText(tr(code, "sub"))
+        self.drop_title.setText(tr(code, "drop"))
+        self.drop_hint.setText(tr(code, "drop_hint"))
+        self.start_btn.setText(tr(code, "start"))
+        self.clear_btn.setText(tr(code, "clear"))
+        self.cancel_btn.setText(tr(code, "cancel"))
+        for seg in (self.tier_seg, self.set_tier_seg):
+            for btn, name in zip(seg._buttons, tr(code, "tiers")):
+                btn.setText(name)
+        self.resize_combo.clear()
+        self.resize_combo.addItems(tr(code, "resize_opts"))
+        self.resize_combo.setCurrentIndex(self.settings.get("resize_mode"))
 
     def _on_tier_changed(self, i):
         self.settings.set("tier", i)
