@@ -1,0 +1,31 @@
+<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><style>
+*{margin:0;padding:0;box-sizing:border-box;font-family:"Segoe UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
+body{width:1280px;height:800px;overflow:hidden;background:#fbfbfc;color:#111}
+.winbar{height:40px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;font-size:13px}
+.winbtns span{display:inline-block;width:44px;text-align:center;font-size:12px;color:#888}
+.gear{width:38px;height:38px;border:1px solid #e2e6ec;background:#fff;border-radius:10px;text-align:center;line-height:38px;font-size:18px;color:#555}
+.card{background:#fff;border:1px solid #e6eaf0;border-radius:14px;padding:6px 22px;margin-bottom:16px}
+.row{display:flex;align-items:center;justify-content:space-between;padding:15px 0;border-bottom:1px solid #f0f2f5}
+.row:last-child{border-bottom:none}
+.t{font-size:15px}.d{font-size:12px;color:#999;margin-top:3px}
+.tog{width:46px;height:26px;border-radius:999px;background:#111;position:relative;flex:none}
+.tog:after{content:"";position:absolute;right:3px;top:3px;width:20px;height:20px;border-radius:50%;background:#fff}
+.tog.off{background:#d8dde5}.tog.off:after{right:auto;left:3px}
+.seg{display:inline-flex;background:#eef1f5;border-radius:999px;padding:3px;font-size:13px}
+.seg span{padding:6px 18px;color:#555}.seg .on{background:#111;color:#fff;border-radius:999px}
+input[type=range]{width:220px;accent-color:#111}
+.sec{font-size:12px;letter-spacing:2px;color:#999;margin:20px 4px 10px}
+</style></head><body>
+<div class="winbar"><div><b>DCT VisuLoss</b></div><div class="winbtns"><span>—</span><span>▢</span><span>✕</span></div></div>
+<div style="padding:8px 240px">
+ <div style="display:flex;align-items:center;gap:14px"><div class="gear">←</div><div style="font-size:26px;font-weight:650">设置</div></div>
+ <div class="sec">压缩</div><div class="card">
+<div class="row"><div><div class="t">压缩模式</div><div class="d">智能逐块量化，或传统质量模式</div></div><div class="seg"><span class="on">智能</span><span class="">质量</span></div></div><div class="row"><div><div class="t">智能档位</div><div class="d">均衡画质优先，极致体积优先</div></div><div class="seg"><span class="on">均衡</span><span class="">强力</span><span class="">极致</span></div></div><div class="row"><div><div class="t">质量模式滑杆</div><div class="d">仅质量模式生效，默认 85</div></div><span style="font-size:14px;color:#666">85&ensp;</span><input type="range" value="85"></div><div class="row"><div><div class="t">感知量化</div><div class="d">质量模式下按人眼敏感度分配量化</div></div><div class="tog"></div></div>
+ </div>
+ <div class="sec">画质保护</div><div class="card">
+<div class="row"><div><div class="t">已高度压缩自动跳过</div><div class="d">源图量化表已很粗时不再重复压缩</div></div><div class="tog"></div></div><div class="row"><div><div class="t">压完变大保留原图</div><div class="d">优化后不比原图小时放弃输出</div></div><div class="tog"></div></div><div class="row"><div><div class="t">文字截图保护 4:4:4</div><div class="d">关闭色度子采样，防文字色边（体积略增）</div></div><div class="tog off"></div></div><div class="row"><div><div class="t">保留 EXIF / ICC</div><div class="d">拍摄信息与色彩配置随输出保留</div></div><div class="tog"></div></div>
+ </div>
+ <div class="sec">输出</div><div class="card">
+<div class="row"><div><div class="t">输出方式</div><div class="d">另存副本最安全，覆盖不可撤销</div></div><div class="seg"><span class="on">另存副本</span><span class="">指定文件夹</span><span class="">覆盖原图</span></div></div><div class="row"><div><div class="t">文件名后缀</div><div class="d">另存副本时追加，如 photo_optimized.jpg</div></div><span style="background:#f2f4f7;border-radius:8px;padding:8px 14px;font-size:14px">_optimized</span></div><div class="row"><div><div class="t">完成后打开输出文件夹</div><div class="d"></div></div><div class="tog off"></div></div>
+ </div>
+</div></body></html>
