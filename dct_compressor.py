@@ -12,7 +12,7 @@ DCT视觉无损图像压缩工具 v1.0
   3. 色度子采样 - 4:2:0色度抽样，利用人眼对色彩分辨率低的特性
   4. 熵编码 - Huffman编码进一步压缩数据
 
-作者: CherryClaw
+作者: DCT VisuLoss
 版本: 1.0
 """
 
@@ -300,6 +300,10 @@ class DCTCompressor:
             skip_highly_compressed=skip_highly_compressed,
             exif=_exif, icc_profile=_icc)
         if result is None:
+            import adaptive_engine as _ae
+            note = ('源图已含优化标记，跳过'
+                    if _ae._has_optimized_marker(input_path)
+                    else '源图已高度压缩，跳过')
             shutil.copyfile(input_path, output_path)
             return {
                 'input': input_path, 'output': output_path,
@@ -308,7 +312,7 @@ class DCTCompressor:
                 'ratio': 1.0, 'reduction_pct': 0.0, 'psnr': float('inf'),
                 'quality': None, 'mode': 'smart', 'skipped': True,
                 'dimensions': f'{w}x{h}',
-                'note': '源图已高度压缩，跳过',
+                'note': note,
             }
 
         aqf_map, _q_final = result
