@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""最小 baseline JPEG DCT 系数读取器（不依赖 PIL 的像素解码）。
+
+直接读取源 JPEG 的 DCT 系数做反量化/再量化，避免从像素重算带来的二次损失。
+这里把 baseline (SOF0) JPEG 的 Huffman 流解出来，得到每个 8x8 块的量化系数。
+"""
+import struct
+
+ZIGZAG = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
+          35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+
+
+class BitReader:
+    def __init__(self, data, pos):
+        self.d = data; self.p = pos; self.buf = 0; self.n = 0
+
+    def _fill(self):
+        if self.p >= len(self.d): return
+        b = self.d[self.p]; self.p += 1
+        if b == 0xFF:
+            nxt = self.d[self.p] if self.p < len(self.d) else 0
+            if nxt == 0x00:
+                self.p += 1
+            elif 0xD0 <= nxt <= 0xD7:
+                self.p += 1; self.buf = 0; self.n = 0; return
+            else:
+                return
+        self.buf = (self.buf << 8) | b; self.n += 8
+
+    def bit(self):
+        if self.n == 0: self._fill()
+        if self.n == 0: return 0
+        self.n -= 1
+        return (self.buf >> self.n) & 1
+
+    def bits(self, k):
+        v = 0
+        for _ in range(k): v = (v << 1) | self.bit()
+        return v
+
+    def reset(self):
+        self.buf = 0; self.n = 0
+
+
+def _huff_table(counts, symbols):
+    table = {}
+    code = 0; k = 0
+    for length in range(1, 17):
+        for _ in range(counts[length - 1]):
+            table[(length, code)] = symbols[k]; k += 1; code += 1
+        code <<= 1
+    return table
+
+
+def _decode_huff(br, table):
+    code = 0
+    for length in range(1, 17):
+        code = (code << 1) | br.bit()
+        v = table.get((length, code))
+        if v is not None: return v
+    return 0
+
+
+def _extend(v, s):
+    if s == 0: return 0
+    return v if v >= (1 << (s - 1)) else v - (1 << s) + 1
+
+
+def read_jpeg_dct(path):
+    """返回 dict: width, height, comps=[{id,h,v,tq,blocks(list of 8x8 int list, raster)}], qtables{id: [64 nat]}
+
+    只支持 baseline (SOF0)。progressive / 其它返回 None。
+    """
+    data = open(path, 'rb').read()
+    assert data[:2] == b'\xff\xd8'
+    p = 2
+    qtables = {}; huff = {}; comps = None; w = h = 0
+    while p < len(data):
+        if data[p] != 0xFF: p += 1; continue
+        m = data[p + 1]; p += 2
+        if m in (0xD8, 0xD9, 0x01) or 0xD0 <= m <= 0xD7: continue
+        ln = struct.unpack_from('>H', data, p)[0]
+        seg = data[p + 2:p + ln]; p += ln
+        if m == 0xDB:  # DQT
+            i = 0
+            while i < len(seg):
+                pq = seg[i] >> 4; tq = seg[i] & 15; i += 1
+                tbl = [0] * 64
+                for k in range(64):
+                    tbl[k] = seg[i] if pq == 0 else struct.unpack_from('>H', seg, i)[0]
+                    i += 1 if pq == 0 else 2
+                qtables[tq] = tbl
+        elif m == 0xC4:  # DHT
+            i = 0
+            while i < len(seg):
+                tc = seg[i] >> 4; th = seg[i] & 15; i += 1
+                counts = list(seg[i:i + 16]); i += 16
+                nsym = sum(counts)
+                symbols = list(seg[i:i + nsym]); i += nsym
+                huff[(tc, th)] = _huff_table(counts, symbols)
+        elif m in (0xC0, 0xC1):  # SOF0/1 baseline
+            h, w = struct.unpack_from('>HH', seg, 1)
+            nc = seg[5]
+            comps = []
+            for c in range(nc):
+                cid = seg[6 + c * 3]; hv = seg[7 + c * 3]; tq = seg[8 + c * 3]
+                comps.append({'id': cid, 'h': hv >> 4, 'v': hv & 15, 'tq': tq, 'blocks': []})
+        elif m == 0xC2:
+            return None  # progressive 不支持
+        elif m == 0xDA:  # SOS
+            ns = seg[0]
+            sel = {}
+            for c in range(ns):
+                cs = seg[1 + c * 2]; td = seg[2 + c * 2] >> 4; ta = seg[2 + c * 2] & 15
+                sel[cs] = (td, ta)
+            # scan data starts right after this segment (p)
+            break
+    if comps is None: return None
+
+    br = BitReader(data, p)
+    hmax = max(c['h'] for c in comps); vmax = max(c['v'] for c in comps)
+    mcux = (w + 8 * hmax - 1) // (8 * hmax)
+    mcuy = (h + 8 * vmax - 1) // (8 * vmax)
+
+    preds = {c['id']: 0 for c in comps}
+    for my in range(mcuy):
+        for mx in range(mcux):
+            for c in comps:
+                td, ta = sel[c['id']]
+                dct = huff.get((0, td)); act = huff.get((1, ta))
+                for by in range(c['v']):
+                    for bx in range(c['h']):
+                        blk = [0] * 64
+                        s = _decode_huff(br, dct)
+                        diff = _extend(br.bits(s), s) if s else 0
+                        preds[c['id']] += diff
+                        blk[0] = preds[c['id']]
+                        k = 1
+                        while k < 64:
+                            rs = _decode_huff(br, act)
+                            r = rs >> 4; s2 = rs & 15
+                            if s2 == 0:
+                                if r == 15: k += 16; continue
+                                break
+                            k += r
+                            if k >= 64: break
+                            blk[k] = _extend(br.bits(s2), s2)
+                            k += 1
+                        c['blocks'].append(blk)
+    for c in comps:
+        c['blocks'] = [[blk[ZIGZAG.index(i)] if False else blk[i] for i in range(64)] for blk in c['blocks']]
+    return {'width': w, 'height': h, 'comps': comps, 'qtables': qtables}
+
+
+if __name__ == '__main__':
+    import sys
+    r = read_jpeg_dct(sys.argv[1])
+    print('size', r['width'], r['height'], 'comps', [(c['id'], c['h'], c['v'], len(c['blocks'])) for c in r['comps']])
+    print('q0', r['qtables'][0][:16])
+    print('first block DC', r['comps'][0]['blocks'][0][0])
