@@ -1044,9 +1044,8 @@ function runWorker(payload,onProgress){
         reject(new Error(e.data.message)); }
     };
     worker.onerror=e=>{ worker.terminate(); currentWorker=null; reject(new Error(e.message||'worker blocked')); };
-    const transfer=[payload.y,payload.cb,payload.cr];
-    if (payload.srcBlocks) transfer.push(payload.srcBlocks);
-    worker.postMessage(payload,transfer);
+    // 不用 transfer：Worker 被拦回退主线程时 buffer 不能已被 detach
+    worker.postMessage(payload);
   });
 }
 async function compressOne(item,onProgress){
