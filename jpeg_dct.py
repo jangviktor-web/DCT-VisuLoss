@@ -116,7 +116,7 @@ def read_jpeg_dct(path):
     data = open(path, 'rb').read()
     assert data[:2] == b'\xff\xd8'
     p = 2
-    qtables = {}; huff = {}; comps = None; w = h = 0
+    qtables = {}; huff = {}; huff_raw = {}; comps = None; w = h = 0
     while p < len(data):
         if data[p] != 0xFF: p += 1; continue
         m = data[p + 1]; p += 2
@@ -140,6 +140,7 @@ def read_jpeg_dct(path):
                 nsym = sum(counts)
                 symbols = list(seg[i:i + nsym]); i += nsym
                 huff[(tc, th)] = _huff_table(counts, symbols)
+                huff_raw[(tc, th)] = (counts, symbols)
         elif m in (0xC0, 0xC1):  # SOF0/1 baseline
             h, w = struct.unpack_from('>HH', seg, 1)
             nc = seg[5]
@@ -167,6 +168,53 @@ def read_jpeg_dct(path):
         c['bw'] = mcux * c['h']
         c['bh'] = mcuy * c['v']
         c['blocks'] = [None] * (c['bw'] * c['bh'])
+
+    # 可选原生解码（numba）：公式/语义与查表路径一致，无 restart 时启用
+    if len(comps) == 3 and not _has_restart(data, p):
+        try:
+            import numpy as _np
+            from native_kernels import HAVE_NUMBA, decode_scan_native
+            if HAVE_NUMBA:
+                def _tab_arrays(tc):
+                    ids = sorted({sel[c['id']][tc] for c in comps})
+                    remap = {old: i for i, old in enumerate(ids)}
+                    counts = _np.zeros((len(ids), 16), dtype=_np.int64)
+                    symbols = _np.zeros((len(ids), 256), dtype=_np.int64)
+                    mincode = _np.zeros((len(ids), 16), dtype=_np.int64)
+                    maxcode = _np.full((len(ids), 16), -1, dtype=_np.int64)
+                    valptr = _np.zeros((len(ids), 16), dtype=_np.int64)
+                    for old in ids:
+                        i = remap[old]
+                        cnt, sym = huff_raw[(tc, old)]
+                        counts[i] = cnt
+                        symbols[i, :len(sym)] = sym
+                        code = 0; k = 0
+                        for length in range(16):
+                            if cnt[length]:
+                                valptr[i, length] = k
+                                mincode[i, length] = code
+                                code += cnt[length]
+                                maxcode[i, length] = code - 1
+                                k += cnt[length]
+                            code <<= 1
+                    return (counts, symbols, mincode, maxcode, valptr), remap
+                dc_tabs, dc_remap = _tab_arrays(0)
+                ac_tabs, ac_remap = _tab_arrays(1)
+                outs = [_np.zeros((c['bw'] * c['bh'], 64), dtype=_np.int64) for c in comps]
+                decode_scan_native(
+                    _np.frombuffer(data[p:], dtype=_np.uint8).copy(),
+                    *dc_tabs, *ac_tabs,
+                    _np.array([c['h'] for c in comps], dtype=_np.int64),
+                    _np.array([c['v'] for c in comps], dtype=_np.int64),
+                    _np.array([dc_remap[sel[c['id']][0]] for c in comps], dtype=_np.int64),
+                    _np.array([ac_remap[sel[c['id']][1]] for c in comps], dtype=_np.int64),
+                    _np.array([c['bw'] for c in comps], dtype=_np.int64),
+                    mcux, mcuy, outs[0], outs[1], outs[2])
+                for c, out in zip(comps, outs):
+                    c['blocks'] = out  # ndarray (N,64)，引擎按行索引兼容
+                return {'width': w, 'height': h, 'comps': comps, 'qtables': qtables}
+        except Exception:
+            pass
 
     if _has_restart(data, p):
         br = BitReader(data, p)
