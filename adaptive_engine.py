@@ -194,6 +194,8 @@ def metric_B(coef_plane: np.ndarray, gate: float) -> float:
 def _block_means_4(plane: np.ndarray) -> np.ndarray:
     """全部 4x4 块均值（含边缘不满块，按实际像素数，与原切片语义一致）。"""
     h, w = plane.shape
+    if h % 4 == 0 and w % 4 == 0:
+        return plane.astype(np.float64).reshape(h // 4, 4, w // 4, 4).mean(axis=(1, 3))
     integ = np.zeros((h + 1, w + 1), dtype=np.float64)
     integ[1:, 1:] = np.cumsum(np.cumsum(plane.astype(np.float64), 0), 1)
     ys = np.arange(0, h, 4)
@@ -206,23 +208,25 @@ def _block_means_4(plane: np.ndarray) -> np.ndarray:
     return sums / counts
 
 
-def metric_C(orig: np.ndarray, recon: np.ndarray) -> float:
+def metric_C(orig: np.ndarray, recon: np.ndarray, orig_means=None) -> float:
     """ 4x4 块「重建均值/原图均值」落在 (0.6, 1.4) 的占比。（向量化，公式不变）"""
     if orig.size == 0:
         return 0.0
+    if orig_means is None:
+        orig_means = _block_means_4(orig)
     ratio = ((_block_means_4(recon) + EPS_RATIO)
-             / (_block_means_4(orig) + EPS_RATIO))
+             / (orig_means + EPS_RATIO))
     return float(((ratio > 0.6) & (ratio < 1.4)).mean())
 
 
-def my_jq_eval(orig, recon, coef_plane, gate) -> tuple[float, float, float, float]:
+def my_jq_eval(orig, recon, coef_plane, gate, orig_means=None) -> tuple[float, float, float, float]:
     """myJQevalBlck: score = A^1.5 · B · C^0.5"""
     bp = block_psnr_array(orig, recon)
     if float(bp.sum()) == 0.0:      # ucomisd xmm0, 0 → IDENTICAL BLOCK
         return 1.0, 1.0, 1.0, 1.0
     a = metric_A(bp)
     b = metric_B(coef_plane, gate)
-    c = metric_C(orig, recon)
+    c = metric_C(orig, recon, orig_means)
     return (a ** 1.5) * b * (c ** 0.5), a, b, c
 
 
@@ -454,7 +458,7 @@ def _coef_plane(blocks, h, w):
     return plane[:h, :w]
 
 
-def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf, coef_plane=None):
+def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf, coef_plane=None, orig_means=None):
     """对一个 tile 在给定 AQF 下求 score（复用 myJQevalBlck 的三分项）。"""
     alpha = set_calc_qmat_weight(aqf, min_aqf, max_aqf)
     q_new = calc_quant_mat(aqf, alpha, q_src, STD_LUMA)
@@ -464,7 +468,7 @@ def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf, coef_plane=None):
     if coef_plane is None:
         coef_plane = _coef_plane(blocks, h, w)
     gate = gate_measure(orig, recon)
-    score, a, b, c = my_jq_eval(orig, recon, coef_plane, gate)
+    score, a, b, c = my_jq_eval(orig, recon, coef_plane, gate, orig_means)
     return score, gate, a, b, c
 
 
@@ -475,9 +479,10 @@ def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_i
     best = None
     blocks = np.asarray(blocks, dtype=np.float64)
     coef_plane = _coef_plane(blocks, orig.shape[0], orig.shape[1])
+    orig_means = _block_means_4(orig)  # 与 AQF 无关，搜索前算一次
     for _ in range(max_iter):
         score, gate, a, b, c = _eval_region(orig, blocks, q_src, s.cur,
-                                            min_aqf, max_aqf, coef_plane)
+                                            min_aqf, max_aqf, coef_plane, orig_means)
         thr = update_qualthr(thr, gate)
         if score >= thr:
             best = (s.cur, score)
