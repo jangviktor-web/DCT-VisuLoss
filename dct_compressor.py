@@ -171,7 +171,9 @@ class DCTCompressor:
         return lum_q, chrom_q
 
     def compress_image(self, input_path, output_path, quality=75, use_perceptual=True,
-                       mode='quality', smart_tier=0):
+                       mode='quality', smart_tier=0, subsampling='4:2:0',
+                       skip_highly_compressed=True, keep_if_larger=True,
+                       preserve_exif=True):
         """
         使用DCT感知压缩处理单张图片
 
@@ -186,10 +188,17 @@ class DCTCompressor:
         """
         # 智能模式：逐块自适应量化，不用调质量滑杆
         if mode == 'smart':
-            return self._compress_smart(input_path, output_path, smart_tier)
+            return self._compress_smart(input_path, output_path, smart_tier,
+                subsampling=subsampling,
+                skip_highly_compressed=skip_highly_compressed,
+                keep_if_larger=keep_if_larger, preserve_exif=preserve_exif)
 
         # 读取原图（按 EXIF 方向摆正，透明通道铺白底）
-        img = ImageOps.exif_transpose(Image.open(input_path))
+        _src = Image.open(input_path)
+        _icc = _src.info.get('icc_profile') if preserve_exif else None
+        img = ImageOps.exif_transpose(_src)
+        # 用摆正后的 EXIF（方向标签已重置），避免二次旋转
+        _exif = (img.getexif().tobytes() or None) if preserve_exif else None
         if img.mode in ('RGBA', 'LA', 'P'):
             img = img.convert('RGBA')
             bg = Image.new('RGB', img.size, (255, 255, 255))
@@ -209,16 +218,20 @@ class DCTCompressor:
         # 感知模式把算好的量化表真正传给编码器；标准模式走 quality 缩放
         if use_perceptual:
             img.save(output_path, 'JPEG', optimize=True, progressive=True,
-                     subsampling='4:2:0',
+                     subsampling=subsampling,
+                     **({'exif': _exif} if _exif else {}),
+                     **({'icc_profile': _icc} if _icc else {}),
                      qtables=[lum_q.flatten().tolist(),
                               chrom_q.flatten().tolist()])
         else:
             img.save(output_path, 'JPEG', quality=quality,
-                     optimize=True, progressive=True)
+                     optimize=True, progressive=True, subsampling=subsampling,
+                     **({'exif': _exif} if _exif else {}),
+                     **({'icc_profile': _icc} if _icc else {}))
 
         compressed_size = os.path.getsize(output_path)
         kept_original = False
-        if compressed_size >= original_size and \
+        if keep_if_larger and compressed_size >= original_size and \
                 os.path.abspath(output_path) != os.path.abspath(input_path):
             # 压完反而更大：保留原图副本，不做无用功
             import shutil
@@ -254,7 +267,9 @@ class DCTCompressor:
             'chrom_quant_max': int(np.max(chrom_q)),
         }
 
-    def _compress_smart(self, input_path, output_path, tier=0):
+    def _compress_smart(self, input_path, output_path, tier=0,
+                        subsampling='4:2:0', skip_highly_compressed=True,
+                        keep_if_larger=True, preserve_exif=True):
         """智能模式：调用 adaptive_engine 逐块搜索量化强度。
 
         tier: 0=均衡 1=强力 2=极致（数字越大压得越狠）
@@ -267,8 +282,16 @@ class DCTCompressor:
         with Image.open(input_path) as im:
             w, h = ImageOps.exif_transpose(im).size
 
+        _exif = _icc = None
+        if preserve_exif:
+            with Image.open(input_path) as _im:
+                _icc = _im.info.get('icc_profile')
+                _exif = ImageOps.exif_transpose(_im).getexif().tobytes() or None
         result = adaptive_engine.compress_image(
-            input_path, output_path, quality=int(tier))
+            input_path, output_path, quality=int(tier),
+            subsampling=subsampling,
+            skip_highly_compressed=skip_highly_compressed,
+            exif=_exif, icc_profile=_icc)
         if result is None:
             shutil.copyfile(input_path, output_path)
             return {
@@ -283,7 +306,7 @@ class DCTCompressor:
 
         aqf_map, _q_final = result
         compressed_size = os.path.getsize(output_path)
-        kept_original = compressed_size >= original_size
+        kept_original = keep_if_larger and compressed_size >= original_size
         if kept_original:
             shutil.copyfile(input_path, output_path)
             compressed_size = original_size
