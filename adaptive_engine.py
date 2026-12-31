@@ -87,6 +87,8 @@ def _tier_params(quality):
     return start, mn, start + 30.0, tol
 AQ_TBL1 = (0.45, 0.32, 0.16)
 
+STP_THRESHOLD = 0.6     # STP 合成 tile 判定门限（synth_penalty 起点）
+STP_AQF_FLOOR = 75.0    # 合成 tile 的 AQF 下限（AQF 越高量化表越细 → 越保守）
 EPS_RATIO = 1e-4        # 比值平滑
 RATIO_THR = 0.02        # gate 的比值门限
 GATE_SCORE = 0.75       # gate 单点得分
@@ -322,10 +324,41 @@ def update_qualthr(thr: float, gate: float) -> float:
 
 def synth_penalty(x: float) -> float:
     """ 合成图惩罚 —— x>0.6 时 ((min(x,2)−0.6)/1.4)^2 · 0.2"""
-    if x <= 0.6:
+    if x <= STP_THRESHOLD:
         return 0.0
     y = min(x, 2.0)
-    return ((y - 0.6) / 1.4) ** 2 * 0.2
+    return ((y - STP_THRESHOLD) / (2.0 - STP_THRESHOLD)) ** 2 * 0.2
+
+
+def synth_tile_score(orig: np.ndarray) -> float:
+    """ 合成图特征（tile 级，仅用像素统计）：
+      sharp  = 相邻像素差 ≥60 的占比（锐利单像素边缘 / 文字笔画）
+      extreme= 像素落在 ≤16 或 ≥240 的占比（文字/纯色块的高对比两端）
+      contrast=8x8 块 range>80 的占比（硬边/文字块）
+      flat   = 恒定 run 占比超过 0.92 的超出量（大面积纯色填充）
+    返回 x（0..2+），x>STP_THRESHOLD 判为合成 tile。
+    照片（连续纹理）三项都极低，x 通常 <0.05。
+    """
+    t = orig.astype(np.float64)
+    if t.shape[0] < 4 or t.shape[1] < 4:
+        return 0.0
+    eqh = (t[:, 1:-1] == t[:, :-2]) & (t[:, 1:-1] == t[:, 2:])
+    eqv = (t[1:-1, :] == t[:-2, :]) & (t[1:-1, :] == t[2:, :])
+    const = 0.5 * (float(eqh.mean()) + float(eqv.mean()))
+    gy = np.abs(np.diff(t, axis=0)).ravel()
+    gx = np.abs(np.diff(t, axis=1)).ravel()
+    g = np.concatenate([gy, gx])
+    sharp = float((g >= 60.0).mean())
+    extreme = float(((t <= 16.0) | (t >= 240.0)).mean())
+    th8, tw8 = t.shape[0] // 8 * 8, t.shape[1] // 8 * 8
+    if th8 and tw8:
+        b = (t[:th8, :tw8].reshape(th8 // 8, 8, tw8 // 8, 8)
+             .transpose(0, 2, 1, 3).reshape(-1, 64))
+        contrast = float(((b.max(axis=1) - b.min(axis=1)) > 80.0).mean())
+    else:
+        contrast = 0.0
+    flat = max(0.0, (const - 0.92) / 0.08)
+    return min(2.0, 3.0 * sharp + 1.5 * extreme + 1.5 * contrast + flat)
 
 
 # =====================================================================
@@ -534,12 +567,20 @@ def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf, coef_plane=None, or
     return score, gate, a, b, c
 
 
-def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_iter=20):
-    """对一个 tile 跑括号割线搜索（updateAQFsecant2），返回 (aqf, score, thr)。"""
+def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_iter=20,
+                   stp: bool = False):
+    """对一个 tile 跑括号割线搜索（updateAQFsecant2），返回 (aqf, score, thr)。
+
+    stp=True 时先对该 tile 做合成图判定（synthTileClassify），判为合成则把
+    synth_penalty 从每次评分的 score 里扣掉 → 搜索要求更高 AQF（更保守）。
+    """
     blocks = np.asarray(blocks, dtype=np.float64)
     coef_plane = _coef_plane(blocks, orig.shape[0], orig.shape[1])
     orig_means = _block_means_4(orig)  # 与 AQF 无关，搜索前算一次
-    if _HAVE_NUMBA and orig.shape[0] % 8 == 0 and orig.shape[1] % 8 == 0:
+    pen = 0.0
+    if stp:
+        pen = synth_penalty(synth_tile_score(orig))
+    if _HAVE_NUMBA and not stp and orig.shape[0] % 8 == 0 and orig.shape[1] % 8 == 0:
         try:
             return _search_native(
                 np.ascontiguousarray(orig, dtype=np.float64),
@@ -558,6 +599,9 @@ def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_i
     for _ in range(max_iter):
         score, gate, a, b, c = _eval_region(orig, blocks, q_src, s.cur,
                                             min_aqf, max_aqf, coef_plane, orig_means)
+        if pen > 0.0:
+            # 合成 tile 保守惩罚：评分扣掉 synthPenalty → 搜索更早停手（AQF 更高）
+            score = max(0.0, score - pen)
         thr = update_qualthr(thr, gate)
         if score >= thr:
             best = (s.cur, score)
@@ -641,7 +685,8 @@ def _has_optimized_marker(path) -> bool:
 def compress_image(in_path: str, out_path: str, quality=0,
                    tile: int = 0, verbose: bool = False,
                    subsampling: str = '4:2:0', skip_highly_compressed: bool = True,
-                   exif: bytes = None, icc_profile: bytes = None):
+                   exif: bytes = None, icc_profile: bytes = None,
+                   stp: bool = False):
     src = ImageOps.exif_transpose(Image.open(in_path))
     src.load()
     if src.mode in ("RGBA", "LA", "P"):
@@ -719,8 +764,11 @@ def compress_image(in_path: str, out_path: str, quality=0,
         else:
             blocks = _blocks_of(orig, orig.shape[0], orig.shape[1])
         m, sc, th = _search_region(orig, blocks, q_src, min_aqf, max_aqf, start_aqf,
-                                   tol=tol)
-        return ty, tx, m, sc, th
+                                   tol=tol, stp=stp)
+        x = synth_tile_score(orig) if stp else 0.0
+        if stp and x > STP_THRESHOLD and verbose:
+            print(f"synthTileClassify() STP used. synthPenalty={synth_penalty(x):.4f} x={x:.3f}")
+        return ty, tx, m, sc, th, x
 
     jobs = [(ty, tx) for ty in range(nt_y) for tx in range(nt_x)]
     # tile 间相互独立：多核并行搜索，结果按坐标回收，语义与串行一致
@@ -731,8 +779,10 @@ def compress_image(in_path: str, out_path: str, quality=0,
             results = list(ex.map(_tile_job, jobs))
     else:
         results = [_tile_job(j) for j in jobs]
-    for ty, tx, m, sc, th in results:
+    x_map = np.zeros((nt_y, nt_x))
+    for ty, tx, m, sc, th, x in results:
         aqf_map[ty, tx] = m
+        x_map[ty, tx] = x
         if verbose:
             print(f"tile ({ty:2d},{tx:2d})  AQF={m:6.2f} score={sc:.3f} thr={th:.3f}")
 
@@ -740,6 +790,9 @@ def compress_image(in_path: str, out_path: str, quality=0,
     aqf_map = handle_last_row_col(aqf_map)
     # 平滑下限用图内最大 AQF（不是搜索上限），与参考实现一致
     aqf_map = smooth_aqf(aqf_map, float(aqf_map.max()))
+    if stp:  # 合成 tile 抬到 AQF 下限（量化表更细，锐边不振铃）
+        aqf_map = np.where(x_map > STP_THRESHOLD,
+                           np.maximum(aqf_map, STP_AQF_FLOOR), aqf_map)
 
     # ---- (3) 最终表 = 最大 AQF 那张 (recalc_final)；每 tile 的差用 AQ 表实现 ----
     max_m = float(aqf_map.max())
@@ -811,9 +864,11 @@ def main():
     ap.add_argument("--tile", type=int, default=0,
                     help="tile 边长（像素）；0=按图像面积自动（256/128/64/32）")
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--stp", action="store_true",
+                    help="开启合成图保守判定（默认关闭）")
     args = ap.parse_args()
     compress_image(args.input, args.output, quality=args.quality,
-                   tile=args.tile, verbose=args.verbose)
+                   tile=args.tile, verbose=args.verbose, stp=args.stp)
 
 
 if __name__ == "__main__":
