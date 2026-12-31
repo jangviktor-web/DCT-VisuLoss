@@ -1,5 +1,5 @@
 @echo off
-title WuSun Compress
+title DCT VisuLoss
 cd /d "%~dp0"
 
 python --version >/dev/null 2>&1
