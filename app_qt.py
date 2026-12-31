@@ -354,6 +354,19 @@ class CompressWorker(QThread):
         from concurrent.futures import ProcessPoolExecutor, as_completed
         jobs = [(i, src, dst, self.cfg) for i, (src, dst) in enumerate(self.jobs)]
         workers = max(1, min(len(jobs), (os.cpu_count() or 2) - 1, 4))
+        # 大图降并发防爆内存：单张 >20MP 只开 1 个进程，>8MP 最多 2 个
+        try:
+            from PIL import Image as _Im
+            max_mp = 0.0
+            for _i, _src, _dst, _cfg in jobs:
+                with _Im.open(_src) as _im:
+                    max_mp = max(max_mp, _im.width * _im.height / 1e6)
+            if max_mp > 20:
+                workers = 1
+            elif max_mp > 8:
+                workers = min(workers, 2)
+        except Exception:
+            pass
         done = 0
         try:
             with ProcessPoolExecutor(max_workers=workers) as pool:
