@@ -57,6 +57,34 @@ AQ_STEP_TBL = (                              # aqspl=1, 8 档
 MINAQF_TBL = (15.0, 10.0, 10.0)               #
 MAXAQF_TBL = (30.0, 30.0, 20.0)               #
 TOLERANCE_TBL = (0.05, 0.06, 0.08)
+TIER_MIN = 0.0
+TIER_MAX = 2.0
+
+
+def _tier_params(quality):
+    """档位参数：整数档 0/1/2 取原表，中间值在相邻档间线性插值。
+
+    返回 (start_aqf, min_aqf, max_aqf, tol)；quality 钳制到 [0.0, 2.0]。
+    max_aqf 沿用 start_aqf + 30.0（与 MAXAQF_TBL 无关，保持原语义）。
+    """
+    q = float(quality)
+    if q <= TIER_MIN:
+        q = TIER_MIN
+    elif q >= TIER_MAX:
+        q = TIER_MAX
+    lo = int(q)
+    if lo >= 2:
+        lo = 2
+    if q == lo:                      # 整数档：直接取表值，保证逐字节不变
+        start = NEW_AQF[lo]
+        mn = MINAQF_TBL[lo]
+        tol = TOLERANCE_TBL[lo]
+    else:
+        t = q - lo
+        start = NEW_AQF[lo] + (NEW_AQF[lo + 1] - NEW_AQF[lo]) * t
+        mn = MINAQF_TBL[lo] + (MINAQF_TBL[lo + 1] - MINAQF_TBL[lo]) * t
+        tol = TOLERANCE_TBL[lo] + (TOLERANCE_TBL[lo + 1] - TOLERANCE_TBL[lo]) * t
+    return start, mn, start + 30.0, tol
 AQ_TBL1 = (0.45, 0.32, 0.16)
 
 EPS_RATIO = 1e-4        # 比值平滑
@@ -610,7 +638,7 @@ def _has_optimized_marker(path) -> bool:
     return False
 
 
-def compress_image(in_path: str, out_path: str, quality: int = 0,
+def compress_image(in_path: str, out_path: str, quality=0,
                    tile: int = 0, verbose: bool = False,
                    subsampling: str = '4:2:0', skip_highly_compressed: bool = True,
                    exif: bytes = None, icc_profile: bytes = None):
@@ -675,9 +703,7 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     nt_y = (h8 + TS - 1) // TS
     nt_x = (w8 + TS - 1) // TS
     aqf_map = np.full((nt_y, nt_x), -1.0)
-    min_aqf = MINAQF_TBL[quality]
-    max_aqf = NEW_AQF[quality] + 30.0
-    start_aqf = NEW_AQF[quality]
+    start_aqf, min_aqf, max_aqf, tol = _tier_params(quality)
 
     def _tile_job(ty_tx):
         ty, tx = ty_tx
@@ -693,7 +719,7 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
         else:
             blocks = _blocks_of(orig, orig.shape[0], orig.shape[1])
         m, sc, th = _search_region(orig, blocks, q_src, min_aqf, max_aqf, start_aqf,
-                                   tol=TOLERANCE_TBL[quality])
+                                   tol=tol)
         return ty, tx, m, sc, th
 
     jobs = [(ty, tx) for ty in range(nt_y) for tx in range(nt_x)]
@@ -780,7 +806,8 @@ def main():
     ap = argparse.ArgumentParser(description="自适应逐块量化压缩")
     ap.add_argument("input")
     ap.add_argument("output")
-    ap.add_argument("--quality", type=int, default=0, choices=(0, 1, 2))
+    ap.add_argument("--quality", type=float, default=0.0,
+                    help="档位 0.0-2.0（可为小数，超出钳制）")
     ap.add_argument("--tile", type=int, default=0,
                     help="tile 边长（像素）；0=按图像面积自动（256/128/64/32）")
     ap.add_argument("-v", "--verbose", action="store_true")
