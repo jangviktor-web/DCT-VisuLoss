@@ -733,6 +733,12 @@ def compress_image(in_path: str, out_path: str, quality=0,
     _im0 = Image.open(in_path)
     # 源量化表必须在 exif_transpose 之前取：exif_transpose 返回的新图不带 quantization
     qt = getattr(_im0, "quantization", None)
+    # 源 DCT 系数只在「源图与摆正后像素同构」时可用：EXIF 方向非 1 时像素被旋转/镜像，
+    # 块网格与系数排列都对不上（90/270 还会换宽高），只能用像素重算。
+    try:
+        _orient = int(_im0.getexif().get(0x0112, 1) or 1)
+    except Exception:
+        _orient = 1
     src = ImageOps.exif_transpose(_im0)
     src.load()
     if src.mode in ("RGBA", "LA", "P"):
@@ -763,9 +769,14 @@ def compress_image(in_path: str, out_path: str, quality=0,
     try:
         if lpf:
             raise RuntimeError('lpf: 系数改从滤波后像素重算，不读源 DCT')
+        if _orient != 1:
+            raise RuntimeError('exif 方向非 1：源 DCT 系数与摆正后的像素不同构，改从像素重算')
         from jpeg_dct import read_jpeg_dct
         r = read_jpeg_dct(in_path)
-        if r is not None and r.get('comps'):
+        # 只认 1/3 分量且分量 id 规范的 YCbCr/灰度 JPEG：CMYK(4 分量) 的 comps[0] 是 C 通道，
+        # 3 分量 RGB JPEG 的 id 是 'R''G''B'，都不能当亮度系数用。
+        if r is not None and r.get('comps') and len(r['comps']) in (1, 3) \
+                and all(0 <= int(c.get('id', 0)) < 16 for c in r['comps']):
             c0 = r['comps'][0]
             qz = r['qtables'][c0['tq']]
             ZIG = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
@@ -776,6 +787,8 @@ def compress_image(in_path: str, out_path: str, quality=0,
             nat[:, ZIG] = raw
             src_blocks = nat.reshape(-1, 8, 8)
             src_bw, src_bh = int(c0.get('bw', (w8 // 8))), int(c0.get('bh', (h8 // 8)))
+            if src_bw < w8 // 8 or src_bh < h8 // 8:   # 源块网格盖不住整图：丢弃，走像素路径
+                raise RuntimeError('源 JPEG 块网格小于图像块网格')
             if verbose:
                 print(f"DCT 来源: 源 JPEG 系数 ({len(src_blocks)} blocks)")
             # 源图 4:4:4（三分量 h=v=1）时，色度系数可直接用，免去像素往返损失
