@@ -11,12 +11,14 @@ import shutil
 import sys
 import tempfile
 
-from PySide6.QtCore import (QEasingCurve, QPropertyAnimation, Qt, QSettings,
+from PySide6.QtCore import (QEasingCurve, QPointF, QPropertyAnimation, Qt, QSettings,
                             QThread, QTimer, Signal, QUrl, QSize)
 from PySide6.QtGui import (QColor, QDesktopServices, QDragEnterEvent, QDropEvent,
-                           QImageReader, QPainter, QPixmap)
+                           QImageReader, QLinearGradient, QPainter, QPixmap,
+                           QRadialGradient)
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QFileDialog, QFrame, QGraphicsDropShadowEffect,
+    QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QComboBox, QMenu, QProgressBar, QPushButton, QScrollArea, QSizeGrip, QSlider,
     QSpinBox, QStackedWidget,
@@ -28,45 +30,93 @@ from i18n import LANGS, tr
 TIER_NAMES = ["均衡", "强力", "极致"]
 
 STYLE = """
-QMainWindow, QWidget#root { background: #fbfbfc; color: #111; }
-QLabel { color: #111; }
-QLabel#subtitle { color: #777; font-size: 14px; }
-QLabel#hint { color: #999; font-size: 12px; }
-QLabel#statNum { font-size: 26px; font-weight: 700; }
-QLabel#statNumGreen { font-size: 26px; font-weight: 700; color: #0a7d42; }
-QLabel#statCap { font-size: 12px; color: #999; }
-QLabel#secTitle { font-size: 12px; color: #999; letter-spacing: 2px; }
-QPushButton#gear { background: #fff; border: 1px solid #e2e6ec; border-radius: 10px;
-                   font-size: 17px; color: #555; }
-QPushButton#gear:hover { background: #f0f2f5; }
-QPushButton#primary { background: #111; color: #fff; border: none; border-radius: 999px;
-                      padding: 11px 34px; font-size: 15px; font-weight: 600; }
-QPushButton#primary:disabled { background: #c9ced6; }
-QPushButton#ghost { background: #fff; color: #333; border: 1px solid #dfe4eb;
-                    border-radius: 999px; padding: 10px 24px; font-size: 14px; }
+/* B 凝光：底色由 Backdrop.paintEvent 画（渐变 + 光斑），控件层用半透明白近似毛玻璃 */
+QMainWindow { background: #EEF3FF; }
+QWidget#root { background: transparent; color: #0F172A; }
+QLabel { color: #0F172A; }
+QLabel#subtitle { color: #64748B; font-size: 14px; }
+QLabel#hint { color: #6E7C90; font-size: 12px; }
+QLabel#statNum { font-size: 30px; font-weight: 650; }
+QLabel#statNumGreen { font-size: 30px; font-weight: 650; color: #12A150; }
+QLabel#statCap { font-size: 12px; color: #64748B; }
+QLabel#secTitle { font-size: 12px; color: #64748B; letter-spacing: 2px; }
+QPushButton#gear { background: rgba(255,255,255,0.78); border: 1px solid rgba(15,23,42,0.06);
+                   border-radius: 19px; font-size: 17px; color: #0F172A; }
+QPushButton#gear:hover { background: #ffffff; color: #2F6BFF; }
+QPushButton#primary { background: #2F6BFF; color: #fff; border: none; border-radius: 999px;
+                      padding: 13px 42px; font-size: 15px; font-weight: 600; }
+QPushButton#primary:hover { background: #1E56E8; }
+QPushButton#primary:pressed { background: #1846C4; }
+QPushButton#primary:disabled { background: #C7D6FF; }
+QPushButton#ghost { background: rgba(255,255,255,0.78); color: #0F172A;
+                    border: 1px solid rgba(15,23,42,0.06); border-radius: 999px;
+                    padding: 10px 24px; font-size: 14px; }
+QPushButton#ghost:hover { background: #ffffff; color: #2F6BFF; }
 QPushButton#ghost:disabled { color: #bbb; }
-QFrame#card { background: #fff; border: 1px solid #e6eaf0; border-radius: 14px; }
-QFrame#dropZone { background: #fff; border: 2px dashed #c9d4e2; border-radius: 18px; }
-QFrame#dropZone[dragging="true"] { border: 2px dashed #5b8def; background: #eef4ff; }
+QFrame#card { background: rgba(255,255,255,0.72); border: 1px solid rgba(15,23,42,0.06);
+              border-radius: 16px; }
+QFrame#dropZone { background: rgba(255,255,255,0.72); border: 1px solid rgba(15,23,42,0.06);
+                  border-radius: 22px; }
+QFrame#dropZone[dragging="true"] { border: 1px solid #2F6BFF; background: rgba(47,107,255,0.06); }
+QFrame#floatbar { background: rgba(255,255,255,0.72); border: 1px solid rgba(15,23,42,0.06);
+                  border-radius: 18px; }
 QListWidget#queue { background: transparent; border: none; outline: none; }
-QListWidget#queue::item { background: #fff; border: 1px solid #e6eaf0;
-                          border-radius: 12px; margin: 4px 2px; padding: 6px; }
-QListWidget#queue::item:selected { border: 1px solid #5b8def; background: #f4f8ff; }
-QProgressBar { border: none; background: #e8ecf1; border-radius: 4px; height: 7px; }
-QProgressBar::chunk { background: #111; border-radius: 4px; }
-QSlider::groove:horizontal { height: 5px; background: #e3e6ea; border-radius: 3px; }
-QSlider::sub-page:horizontal { background: #111; border-radius: 3px; }
+QListWidget#queue::item { background: rgba(255,255,255,0.86); border: 1px solid rgba(15,23,42,0.06);
+                          border-radius: 16px; margin: 5px 2px; padding: 6px; }
+QListWidget#queue::item:selected { border: 1px solid #2F6BFF; background: rgba(47,107,255,0.06); }
+QProgressBar { border: none; background: rgba(15,23,42,0.07); border-radius: 4px; height: 7px; }
+QProgressBar::chunk { background: #2F6BFF; border-radius: 4px; }
+QSlider::groove:horizontal { height: 5px; background: #E3E6EA; border-radius: 3px; }
+QSlider::sub-page:horizontal { background: #2F6BFF; border-radius: 3px; }
 QSlider::handle:horizontal { width: 14px; height: 14px; margin: -6px 0;
-                             background: #111; border: 3px solid #fff;
-                             border-radius: 10px; }
-QSlider:disabled::sub-page:horizontal { background: #c9ced6; }
-QSlider:disabled::handle { background: #bbb; }
-QLabel#valuePill { background: #f0f0f2; color: #111; font-weight: 700;
+                             background: #2F6BFF; border: 3px solid #fff;
+                             border-radius: 9px; }
+QSlider:disabled::sub-page:horizontal { background: #C7D6FF; }
+QSlider:disabled::handle { background: #C7D6FF; }
+QLabel#valuePill { background: rgba(47,107,255,0.10); color: #2F6BFF; font-weight: 700;
                    border-radius: 999px; padding: 4px 12px; font-size: 14px; }
-QLineEdit { background: #f2f4f7; border: 1px solid #e2e6ec; border-radius: 8px;
-            padding: 7px 12px; font-size: 14px; }
+QLineEdit { background: rgba(255,255,255,0.82); border: 1px solid rgba(15,23,42,0.06);
+            border-radius: 8px; padding: 7px 12px; font-size: 14px; }
+QLineEdit:focus { border: 1px solid #2F6BFF; }
+QComboBox, QSpinBox { background: rgba(255,255,255,0.82); border: 1px solid rgba(15,23,42,0.06);
+                      border-radius: 8px; padding: 6px 10px; font-size: 14px; }
 QScrollArea { border: none; background: transparent; }
 """
+
+
+class Backdrop(QWidget):
+    """B 凝光底图：线性渐变 + 两枚光斑。
+
+    Qt 没有 CSS 的 filter:blur()，光斑用 QRadialGradient 的 alpha 衰减近似（零额外开销）。
+    """
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        r = self.rect()
+        g = QLinearGradient(0, 0, r.width(), r.height())
+        g.setColorAt(0.0, QColor("#EEF3FF"))
+        g.setColorAt(0.45, QColor("#F7F9FC"))
+        g.setColorAt(1.0, QColor("#FFF4EC"))
+        p.fillRect(r, g)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        for cx, cy, d, hexcolor, alpha in (
+                (100, 40, 520, "#C7DBFF", 0.40),
+                (r.width() - 90, r.height() - 30, 420, "#FFD9C7", 0.30)):
+            grad = QRadialGradient(QPointF(cx, cy), d / 2.0)
+            inner = QColor(hexcolor)
+            inner.setAlphaF(alpha)
+            outer = QColor(hexcolor)
+            outer.setAlphaF(0.0)
+            mid = QColor(hexcolor)
+            mid.setAlphaF(alpha * 0.55)
+            grad.setColorAt(0.0, inner)
+            grad.setColorAt(0.5, mid)
+            grad.setColorAt(1.0, outer)
+            p.setBrush(grad)
+            p.drawEllipse(QPointF(cx, cy), d / 2.0, d / 2.0)
+        p.end()
+
 
 
 def human_size(n):
@@ -91,11 +141,13 @@ class Segmented(QWidget):
         lay.setContentsMargins(3, 3, 3, 3)
         lay.setSpacing(2)
         self.setStyleSheet(
-            "Segmented{background:#f0f0f2;border-radius:999px;}"
-            "QPushButton{border:none;background:transparent;color:#555;"
-            "padding:7px 22px;border-radius:999px;font-size:14px;}"
-            "QPushButton[on='true']{background:#111;color:#fff;font-weight:600;}"
-            "QPushButton:disabled{color:#bbb;}")
+            "Segmented{background:rgba(255,255,255,0.72);border:1px solid rgba(15,23,42,0.06);"
+            "border-radius:999px;}"
+            "QPushButton{border:none;background:transparent;color:#64748B;"
+            "padding:9px 26px;border-radius:17px;font-size:14px;}"
+            "QPushButton[on='true']{background:#2F6BFF;color:#fff;font-weight:600;border-radius:17px;}"
+            "QPushButton[on='true']:hover{background:#1E56E8;}"
+            "QPushButton:disabled{color:#CBD5E1;}")
         for i, text in enumerate(options):
             btn = QPushButton(text)
             btn.setCursor(Qt.PointingHandCursor)
@@ -168,7 +220,7 @@ class Toggle(QCheckBox):
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        track = QColor("#111") if self.isChecked() else QColor("#d9dce1")
+        track = QColor("#2F6BFF") if self.isChecked() else QColor("#D9DCE1")
         if not self.isEnabled():
             track = QColor("#eceef1")
         p.setPen(Qt.NoPen)
@@ -252,28 +304,38 @@ class QueueItem(QWidget):
         self.name_label = QLabel(os.path.basename(path))
         self.name_label.setStyleSheet("font-size:14px;font-weight:600;")
         self.detail_label = QLabel(human_size(os.path.getsize(path)))
-        self.detail_label.setStyleSheet("font-size:12px;color:#888;")
+        self.detail_label.setStyleSheet("font-size:12px;color:#6E7C90;")
         mid.addWidget(self.name_label)
         mid.addWidget(self.detail_label)
         lay.addLayout(mid, 1)
+        self.pct_label = QLabel("")
+        self.pct_label.setStyleSheet(
+            "font-size:15px;font-weight:650;color:#12A150;")
+        self.pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.pct_label.setMinimumWidth(56)
+        self.pct_label.setVisible(False)
+        lay.addWidget(self.pct_label)
         self.status_label = QLabel("等待")
-        self.status_label.setStyleSheet("font-size:13px;color:#888;")
+        self.status_label.setStyleSheet("font-size:13px;color:#64748B;")
         lay.addWidget(self.status_label)
         self.remove_btn = QPushButton("✕")
         self.remove_btn.setFixedSize(28, 28)
         self.remove_btn.setCursor(Qt.PointingHandCursor)
         self.remove_btn.setStyleSheet(
-            "QPushButton{border:none;background:transparent;color:#aaa;font-size:14px;}"
-            "QPushButton:hover{color:#d33;}")
+            "QPushButton{border:none;background:transparent;color:#94A3B8;font-size:14px;}"
+            "QPushButton:hover{color:#DC2626;}")
         self.remove_btn.clicked.connect(lambda: self.remove_requested.emit(self))
         lay.addWidget(self.remove_btn)
 
-    def set_status(self, status, detail=None, color="#888"):
+    def set_status(self, status, detail=None, color="#64748B", pct=None):
         self.status = status
         self.status_label.setText(status)
         self.status_label.setStyleSheet(f"font-size:13px;color:{color};")
         if detail:
             self.detail_label.setText(detail)
+        if pct is not None:
+            self.pct_label.setText(f"-{pct:.0f}%")
+            self.pct_label.setVisible(True)
         self.remove_btn.setVisible(status not in ("处理中",))
 
 
@@ -415,7 +477,7 @@ class TitleBar(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(16, 0, 8, 0)
         title = QLabel("<b>DCT VisuLoss</b>")
-        title.setStyleSheet("font-size:13px;color:#555;")
+        title.setStyleSheet("font-size:13px;color:#64748B;")
         lay.addWidget(title)
         lay.addStretch()
         for text, slot, name in (("—", window.showMinimized, "winBtn"),
@@ -428,12 +490,12 @@ class TitleBar(QWidget):
             btn.clicked.connect(slot)
             lay.addWidget(btn)
         self.setStyleSheet(
-            "QPushButton#winBtn{border:none;background:transparent;color:#555;"
+            "QPushButton#winBtn{border:none;background:transparent;color:#64748B;"
             "font-size:13px;border-radius:6px;}"
-            "QPushButton#winBtn:hover{background:#eceef1;}"
-            "QPushButton#winClose{border:none;background:transparent;color:#555;"
+            "QPushButton#winBtn:hover{background:rgba(15,23,42,0.06);}"
+            "QPushButton#winClose{border:none;background:transparent;color:#64748B;"
             "font-size:13px;border-radius:6px;}"
-            "QPushButton#winClose:hover{background:#e81123;color:#fff;}")
+            "QPushButton#winClose:hover{background:#DC2626;color:#fff;}")
 
     def _toggle_max(self):
         if self._win.isMaximized():
@@ -474,7 +536,7 @@ class MainWindow(QMainWindow):
         self._results = []
 
         self.stack = QStackedWidget()
-        container = QWidget()
+        container = Backdrop()
         container.setObjectName("root")
         vbox = QVBoxLayout(container)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -514,7 +576,7 @@ class MainWindow(QMainWindow):
         headline = QLabel("照片变小，画质不变。")
         self.headline_label = headline
         headline.setAlignment(Qt.AlignCenter)
-        headline.setStyleSheet("font-size:32px;font-weight:700;margin-top:14px;")
+        headline.setStyleSheet("font-size:32px;font-weight:650;margin-top:14px;")
         lay.addWidget(headline)
         sub = QLabel("智能逐块量化 · 本地处理 · 不上传任何照片")
         self.sub_label = sub
@@ -528,14 +590,17 @@ class MainWindow(QMainWindow):
         self.drop_zone.setCursor(Qt.PointingHandCursor)
         dz = QVBoxLayout(self.drop_zone)
         dz.setContentsMargins(20, 30, 20, 30)
-        icon = QLabel("▣")
+        icon = QLabel("↓")
         icon.setAlignment(Qt.AlignCenter)
-        icon.setStyleSheet("font-size:44px;color:#5b8def;")
-        dz.addWidget(icon)
+        icon.setStyleSheet(
+            "font-size:24px;color:#2F6BFF;background:rgba(47,107,255,0.10);"
+            "border-radius:28px;")
+        icon.setFixedSize(56, 56)
+        dz.addWidget(icon, 0, Qt.AlignHCenter)
         t = QLabel("拖入照片或文件夹")
         self.drop_title = t
         t.setAlignment(Qt.AlignCenter)
-        t.setStyleSheet("font-size:18px;")
+        t.setStyleSheet("font-size:16px;font-weight:600;")
         dz.addWidget(t)
         h = QLabel("或点击选择 · JPG / PNG / WebP / BMP / TIFF")
         self.drop_hint = h
@@ -585,12 +650,26 @@ class MainWindow(QMainWindow):
         self.status_label.setAlignment(Qt.AlignCenter)
         lay.addWidget(self.status_label)
 
-        stats = QHBoxLayout()
+        self.floatbar = QFrame()
+        self.floatbar.setObjectName("floatbar")
+        stats = QHBoxLayout(self.floatbar)
+        stats.setContentsMargins(0, 16, 0, 16)
+        stats.setSpacing(0)
         self.stat_reduction = self._stat_block(stats, "-68%", "平均体积", green=True)
         self.stat_psnr = self._stat_block(stats, "41.6 dB", "典型 PSNR")
         self._stat_block(stats, "100%", "本地处理")
-        lay.addLayout(stats)
+        lay.addWidget(self.floatbar)
+        self._add_shadow(self.drop_zone)
+        self._add_shadow(self.floatbar)
         return page
+
+    def _add_shadow(self, widget):
+        """QSS 无 box-shadow：只给拖放区与统计浮条挂 e3 投影（列表行不挂，避免掉帧）。"""
+        eff = QGraphicsDropShadowEffect(widget)
+        eff.setBlurRadius(32)
+        eff.setOffset(0, 12)
+        eff.setColor(QColor(15, 23, 42, 30))
+        widget.setGraphicsEffect(eff)
 
     def _stat_block(self, parent_lay, num, cap, green=False):
         box = QVBoxLayout()
@@ -617,7 +696,7 @@ class MainWindow(QMainWindow):
         left.addWidget(t)
         if desc:
             d = QLabel(desc)
-            d.setStyleSheet("font-size:12px;color:#999;")
+            d.setStyleSheet("font-size:12px;color:#64748B;")
             left.addWidget(d)
         lay.addLayout(left, 1)
         lay.addWidget(control)
@@ -633,7 +712,7 @@ class MainWindow(QMainWindow):
             if i:
                 line = QFrame()
                 line.setFrameShape(QFrame.HLine)
-                line.setStyleSheet("color:#f0f2f5;")
+                line.setStyleSheet("color:rgba(15,23,42,0.05);")
                 lay.addWidget(line)
             lay.addWidget(row)
         return card
@@ -658,7 +737,7 @@ class MainWindow(QMainWindow):
         back.clicked.connect(lambda: self.stack.setCurrentIndex(0))
         head.addWidget(back)
         st = QLabel("设置")
-        st.setStyleSheet("font-size:25px;font-weight:700;")
+        st.setStyleSheet("font-size:25px;font-weight:650;")
         head.addWidget(st)
         head.addStretch()
         lay.addLayout(head)
@@ -729,7 +808,7 @@ class MainWindow(QMainWindow):
         fb = QHBoxLayout(folder_box)
         fb.setContentsMargins(0, 0, 0, 0)
         self.folder_label = QLabel("未选择")
-        self.folder_label.setStyleSheet("font-size:13px;color:#888;")
+        self.folder_label.setStyleSheet("font-size:13px;color:#64748B;")
         pick = QPushButton("选择…")
         pick.setObjectName("ghost")
         pick.clicked.connect(self._pick_output_folder)
@@ -1053,7 +1132,7 @@ class MainWindow(QMainWindow):
             self.cancel_btn.setEnabled(False)
 
     def _on_file_started(self, i):
-        self.queue[i].set_status("处理中", color="#5b8def")
+        self.queue[i].set_status("处理中", color="#2F6BFF")
 
     def _on_file_done(self, i, result):
         widget = self.queue[i]
@@ -1061,18 +1140,18 @@ class MainWindow(QMainWindow):
         orig = result["original_size"]
         new = result["compressed_size"]
         pct = result.get("reduction_pct", 0)
-        detail = f"{human_size(orig)} → {human_size(new)} · -{pct:.0f}%"
+        detail = f"{human_size(orig)} → {human_size(new)}"
         if result.get("skipped"):
             widget.set_status("跳过", detail + f"（{result.get('note', '')}）",
-                              color="#e08a00")
+                              color="#D97706")
         else:
-            widget.set_status("完成", detail, color="#0a7d42")
+            widget.set_status("完成", detail, color="#12A150", pct=pct)
         self._update_stats()
 
     def _on_file_failed(self, i, message):
         widget = self.queue[i]
         widget.output_path = None
-        widget.set_status("失败", message, color="#d33")
+        widget.set_status("失败", message, color="#DC2626")
 
     def _on_progress(self, done, total):
         self.progress_bar.setValue(done)
@@ -1088,7 +1167,7 @@ class MainWindow(QMainWindow):
         if cancelled:
             for widget in self.queue:
                 if widget.status in ("等待", "处理中"):
-                    widget.set_status("已取消", color="#999")
+                    widget.set_status("已取消", color="#64748B")
             self.status_label.setText("已取消")
         else:
             done = sum(1 for q in self.queue if q.status == "完成")
