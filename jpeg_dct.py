@@ -162,6 +162,11 @@ def read_jpeg_dct(path):
     mcux = (w + 8 * hmax - 1) // (8 * hmax)
     mcuy = (h + 8 * vmax - 1) // (8 * vmax)
     preds = {c['id']: 0 for c in comps}
+    # 块按分量光栅序存放（MCU 交织序在解码时散射回网格位置）
+    for c in comps:
+        c['bw'] = mcux * c['h']
+        c['bh'] = mcuy * c['v']
+        c['blocks'] = [None] * (c['bw'] * c['bh'])
 
     if _has_restart(data, p):
         br = BitReader(data, p)
@@ -188,7 +193,7 @@ def read_jpeg_dct(path):
                                 if k >= 64: break
                                 blk[k] = _extend(br.bits(s2), s2)
                                 k += 1
-                            c['blocks'].append(blk)
+                            c['blocks'][(my * c['v'] + by) * c['bw'] + (mx * c['h'] + bx)] = blk
         return {'width': w, 'height': h, 'comps': comps, 'qtables': qtables}
 
     # 快速路径：64 位位缓冲（左对齐）+ 9 bit 查表
@@ -272,7 +277,7 @@ def read_jpeg_dct(path):
                             v = bits(s2)
                             blk[k] = v if v >= (1 << (s2 - 1)) else v - (1 << s2) + 1
                             k += 1
-                        blocks.append(blk)
+                        blocks[(my * c['v'] + by) * c['bw'] + (mx * c['h'] + bx)] = blk
     return {'width': w, 'height': h, 'comps': comps, 'qtables': qtables}
 
 
