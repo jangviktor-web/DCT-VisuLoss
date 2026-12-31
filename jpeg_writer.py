@@ -160,7 +160,7 @@ def _write_dht(out, tc_th, counts, symbols):
 
 def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
                q_luma_nat, q_chroma_nat, subsampling='4:2:0',
-               exif=None, icc_profile=None):
+               exif=None, icc_profile=None, comment=None):
     """y/cb/cr_blocks: (N,64) zigzag 序已量化系数，块网格行主序。
 
     subsampling '4:2:0' 时色度块网格为亮度的 1/2 x 1/2（向上取整到 MCU）；
@@ -248,6 +248,11 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
     out += b'\xff\xe0'
     _w16(out, 16)
     out += b'JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00'
+    if comment:
+        seg = comment.encode() if isinstance(comment, str) else comment
+        out += b'\xff\xfe'
+        _w16(out, len(seg) + 2)
+        out += seg
     if exif:
         seg = exif if exif[:6] == b'Exif\x00\x00' else b'Exif\x00\x00' + exif
         out += b'\xff\xe1'
