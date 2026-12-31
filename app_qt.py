@@ -11,8 +11,8 @@ import shutil
 import sys
 import tempfile
 
-from PySide6.QtCore import Qt, QSettings, QThread, Signal, QUrl, QSize
-from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QPixmap
+from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal, QUrl, QSize
+from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
@@ -183,7 +183,11 @@ class QueueItem(QWidget):
         self.thumb = QLabel()
         self.thumb.setFixedSize(56, 42)
         self.thumb.setAlignment(Qt.AlignCenter)
-        pix = QPixmap(path)
+        # 缩略图用解码器缩放读入，避免整图全尺寸解码卡界面
+        reader = QImageReader(path)
+        reader.setScaledSize(QSize(112, 84))
+        img = reader.read()
+        pix = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
         if not pix.isNull():
             self.thumb.setPixmap(pix.scaled(56, 42, Qt.KeepAspectRatio,
                                              Qt.SmoothTransformation))
@@ -220,6 +224,40 @@ class QueueItem(QWidget):
         self.remove_btn.setVisible(status not in ("处理中",))
 
 
+
+def _compress_one(job):
+    """子进程执行单张压缩（释放 GIL，界面不卡；多进程并行批量）。"""
+    i, src, dst, cfg = job
+    import shutil as _shutil
+    import tempfile as _tempfile
+    from dct_compressor import DCTCompressor
+    tmp_fd, tmp_path = _tempfile.mkstemp(suffix=".jpg")
+    os.close(tmp_fd)
+    try:
+        result = DCTCompressor().compress_image(
+            src, tmp_path,
+            quality=cfg["quality"],
+            use_perceptual=cfg["perceptual"],
+            mode=cfg["mode"],
+            smart_tier=cfg["tier"],
+            subsampling="4:4:4" if cfg["protect_444"] else "4:2:0",
+            skip_highly_compressed=cfg["skip_highly"],
+            keep_if_larger=cfg["keep_if_larger"],
+            preserve_exif=cfg["preserve_exif"],
+        )
+        os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+        _shutil.move(tmp_path, dst)
+        result["output"] = dst
+        result.pop("aqf_map", None)  # ndarray 不跨进程回传
+        return i, result, None
+    except Exception as exc:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return i, None, f"{type(exc).__name__}: {exc}"
+
+
 class CompressWorker(QThread):
     file_started = Signal(int)
     file_done = Signal(int, object)     # index, result dict
@@ -237,39 +275,42 @@ class CompressWorker(QThread):
         self._cancelled = True
 
     def run(self):
-        from dct_compressor import DCTCompressor
-        compressor = DCTCompressor()
-        cfg = self.cfg
-        for i, (src, dst) in enumerate(self.jobs):
-            if self._cancelled:
-                break
-            self.file_started.emit(i)
-            # 先写临时文件再落位：覆盖原图时不边读边写，失败不毁原图
-            tmp_fd, tmp_path = tempfile.mkstemp(suffix=".jpg")
-            os.close(tmp_fd)
-            try:
-                result = compressor.compress_image(
-                    src, tmp_path,
-                    quality=cfg["quality"],
-                    use_perceptual=cfg["perceptual"],
-                    mode=cfg["mode"],
-                    smart_tier=cfg["tier"],
-                    subsampling="4:4:4" if cfg["protect_444"] else "4:2:0",
-                    skip_highly_compressed=cfg["skip_highly"],
-                    keep_if_larger=cfg["keep_if_larger"],
-                    preserve_exif=cfg["preserve_exif"],
-                )
-                os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
-                shutil.move(tmp_path, dst)
-                result["output"] = dst
-                self.file_done.emit(i, result)
-            except Exception as exc:  # 单个失败不中断整批
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                self.file_failed.emit(i, f"{type(exc).__name__}: {exc}")
-            self.progress.emit(i + 1, len(self.jobs))
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        jobs = [(i, src, dst, self.cfg) for i, (src, dst) in enumerate(self.jobs)]
+        workers = max(1, min(len(jobs), (os.cpu_count() or 2) - 1, 4))
+        done = 0
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                futures = {}
+                for job in jobs:
+                    if self._cancelled:
+                        break
+                    self.file_started.emit(job[0])
+                    futures[pool.submit(_compress_one, job)] = job[0]
+                for fut in as_completed(futures):
+                    if self._cancelled:
+                        for f in futures:
+                            f.cancel()
+                        break
+                    i, result, error = fut.result()
+                    if error:
+                        self.file_failed.emit(i, error)
+                    else:
+                        self.file_done.emit(i, result)
+                    done += 1
+                    self.progress.emit(done, len(jobs))
+        except Exception:
+            # 进程池不可用时回退单进程顺序执行
+            for job in jobs:
+                if self._cancelled:
+                    break
+                i, result, error = _compress_one(job)
+                if error:
+                    self.file_failed.emit(i, error)
+                else:
+                    self.file_done.emit(i, result)
+                done += 1
+                self.progress.emit(done, len(jobs))
         self.finished_all.emit(self._cancelled)
 
 
@@ -629,9 +670,7 @@ class MainWindow(QMainWindow):
             self.add_paths(files)
 
     def add_paths(self, paths):
-        """添加文件/文件夹；去重，不支持的给出提示。返回 (added, skipped)。"""
-        existing = {os.path.abspath(q.path) for q in self.queue}
-        added, unsupported, dup = 0, [], 0
+        """添加文件/文件夹；去重，不支持的给出提示。分批入队，界面不卡。"""
         files = []
         for p in paths:
             if os.path.isdir(p):
@@ -640,13 +679,23 @@ class MainWindow(QMainWindow):
                         files.append(os.path.join(root, name))
             else:
                 files.append(p)
-        for p in files:
+        self._pending_add = getattr(self, "_pending_add", []) + files
+        if not getattr(self, "_adding", False):
+            self._adding = True
+            self._add_stats = [0, 0, []]  # added, dup, unsupported
+            QTimer.singleShot(0, self._add_batch)
+        return len(files), 0
+
+    def _add_batch(self):
+        existing = {os.path.abspath(q.path) for q in self.queue}
+        batch, self._pending_add = self._pending_add[:30], self._pending_add[30:]
+        for p in batch:
             if os.path.splitext(p)[1].lower() not in SUPPORTED_EXT:
-                unsupported.append(os.path.basename(p))
+                self._add_stats[2].append(os.path.basename(p))
                 continue
             ap = os.path.abspath(p)
             if ap in existing:
-                dup += 1
+                self._add_stats[1] += 1
                 continue
             existing.add(ap)
             item_widget = QueueItem(p)
@@ -657,7 +706,13 @@ class MainWindow(QMainWindow):
             self.queue_list.setItemWidget(list_item, item_widget)
             item_widget._list_item = list_item
             self.queue.append(item_widget)
-            added += 1
+            self._add_stats[0] += 1
+        if self._pending_add:
+            self.status_label.setText(f"正在添加…共 {len(self.queue)} 张")
+            QTimer.singleShot(0, self._add_batch)
+            return
+        self._adding = False
+        added, dup, unsupported = self._add_stats
         notes = []
         if unsupported:
             notes.append(f"跳过 {len(unsupported)} 个不支持的文件"
@@ -669,7 +724,8 @@ class MainWindow(QMainWindow):
             self.status_label.setText("；".join(notes))
         elif added:
             self.status_label.setText(f"已添加 {added} 张，共 {len(self.queue)} 张")
-        return added, len(unsupported)
+        if hasattr(self, "_refresh_start_enabled"):
+            self._refresh_start_enabled()
 
     def _remove_item(self, widget):
         if self.worker is not None:
@@ -847,4 +903,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     sys.exit(main())
