@@ -656,6 +656,40 @@ def saturation_proxy(cb: np.ndarray, cr: np.ndarray) -> float:
     return cnt / tot if tot else 0.0
 
 
+def chroma_hf_stats(cb: np.ndarray, cr: np.ndarray) -> dict:
+    """ds_profile 统计：色度 8x8 DCT 中高频（去首行/首列 49 系数）均方能量 + 饱和度。"""
+    h, w = cb.shape
+    h8, w8 = (h + 7) // 8 * 8, (w + 7) // 8 * 8
+    mask = np.ones((8, 8), dtype=bool)
+    mask[0, :] = False
+    mask[:, 0] = False
+    hfs = []
+    for plane in (cb, cr):
+        pad = np.full((h8, w8), 128.0)
+        pad[:h, :w] = plane
+        bl = _blocks_of(pad, h8, w8).reshape(-1, 8, 8)
+        hfs.append(float((bl[:, mask] ** 2).mean()))
+    hf_uv = (hfs[0] + hfs[1]) / 2.0
+    satM = saturation_proxy(cb, cr)
+    return {'hf_cb': hfs[0], 'hf_cr': hfs[1], 'hf_uv': hf_uv, 'satM': satM,
+            'score': hf_uv * (0.5 + 0.5 * satM)}
+
+
+AUTO_DS_THRESHOLD = 5.0
+
+
+def choose_subsampling(cb: np.ndarray, cr: np.ndarray, threshold: float = None):
+    """ds_profile 原型：色度高频率越强越保 4:4:4，平滑/普通照片走 4:2:0。
+
+    score = hf_uv * (0.5 + 0.5*satM)，阈值默认 5.0（见 runs/ds_profile_report.md 标定）。
+    """
+    st = chroma_hf_stats(cb, cr)
+    thr = AUTO_DS_THRESHOLD if threshold is None else float(threshold)
+    st['threshold'] = thr
+    st['subsampling'] = '4:4:4' if st['score'] >= thr else '4:2:0'
+    return st['subsampling'], st
+
+
 def recalc_chroma_aqf(aqf: float, max_aqf: float, satM: float, lmc: int) -> float:
     """ recalc_final: AQF_uv = AQF + (maxAQF − AQF)·s
        s = (satM >= 0.15) ? satM : 0 ; lmc==2 时 s *= 0.5
@@ -732,6 +766,7 @@ def compress_image(in_path: str, out_path: str, quality=0,
 
     # ---- DCT 系数来源：优先从源 JPEG 的 Huffman 流读（本引擎做法），否则退回像素重算 ----
     src_blocks = None   # ndarray (N,8,8)，自然序、已反量化
+    src_bw = src_bh = None   # 源 JPEG 块网格宽高（MCU 对齐，可能比 nb_x/nb_y 大）
     try:
         if lpf:
             raise RuntimeError('lpf: 系数改从滤波后像素重算，不读源 DCT')
@@ -747,6 +782,7 @@ def compress_image(in_path: str, out_path: str, quality=0,
             nat = np.empty_like(raw)
             nat[:, ZIG] = raw
             src_blocks = nat.reshape(-1, 8, 8)
+            src_bw, src_bh = int(c0.get('bw', (w8 // 8))), int(c0.get('bh', (h8 // 8)))
             if verbose:
                 print(f"DCT 来源: 源 JPEG 系数 ({len(src_blocks)} blocks)")
     except Exception:
@@ -781,10 +817,9 @@ def compress_image(in_path: str, out_path: str, quality=0,
         if lpf:
             blocks = _blocks_of(y_lpf[y0:y1, x0:x1], y1 - y0, x1 - x0)
         elif src_blocks is not None:
-            nb_x = w8 // 8
             by0, bx0 = y0 // 8, x0 // 8
             bh, bw = (y1 - y0) // 8, (x1 - x0) // 8
-            blocks = [src_blocks[(by0 + dy) * nb_x + (bx0 + dx)]
+            blocks = [src_blocks[(by0 + dy) * src_bw + (bx0 + dx)]
                       for dy in range(bh) for dx in range(bw)]
         else:
             blocks = _blocks_of(orig, orig.shape[0], orig.shape[1])
@@ -844,7 +879,7 @@ def compress_image(in_path: str, out_path: str, quality=0,
     if lpf:
         y_coef = _blocks_of(y_lpf, h8, w8).reshape(nb_y, nb_x, 8, 8)
     elif src_blocks is not None and len(src_blocks) >= nb_x * nb_y:
-        y_coef = src_blocks[:nb_x * nb_y].reshape(nb_y, nb_x, 8, 8)
+        y_coef = src_blocks.reshape(src_bh, src_bw, 8, 8)[:nb_y, :nb_x]
     else:
         y_pad = np.pad(y, ((0, h8 - h), (0, w8 - w)), mode='edge')
         y_coef = _blocks_of(y_pad, h8, w8).reshape(nb_y, nb_x, 8, 8)
@@ -863,6 +898,13 @@ def compress_image(in_path: str, out_path: str, quality=0,
             idx = (np.arange(by0, by1)[:, None] * nb_x + np.arange(bx0, bx1)[None, :]).ravel()
             y_blocks[idx] = qv.reshape(-1, 64)[:, ZZ].astype(np.int32)
     del y_coef, src_blocks, yp, y
+
+    if subsampling == 'auto':
+        subsampling, ds_stats = choose_subsampling(cb, cr)
+        if verbose:
+            print(f"ds_profile(auto): hf_cb={ds_stats['hf_cb']:.2f} hf_cr={ds_stats['hf_cr']:.2f} "
+                  f"satM={ds_stats['satM']:.3f} score={ds_stats['score']:.2f} "
+                  f"(thr={ds_stats['threshold']}) -> {subsampling}")
 
     def chroma_blocks(plane):
         if subsampling == '4:4:4':
@@ -897,10 +939,13 @@ def main():
                     help="FDCT 前对亮度平面做 [1,2,1]/4 低通（默认关闭）")
     ap.add_argument("--lpf-strength", type=float, default=1.0,
                     help="LPF 强度 0.0-1.0（默认 1.0）")
+    ap.add_argument("--subsampling", choices=['4:2:0', '4:4:4', 'auto'], default='4:2:0',
+                    help="色度下采样：4:2:0 / 4:4:4 / auto（按色度高频率自动选）")
     args = ap.parse_args()
     compress_image(args.input, args.output, quality=args.quality,
                    tile=args.tile, verbose=args.verbose, stp=args.stp,
-                   lpf=args.lpf, lpf_strength=args.lpf_strength)
+                   lpf=args.lpf, lpf_strength=args.lpf_strength,
+                   subsampling=args.subsampling)
 
 
 if __name__ == "__main__":
