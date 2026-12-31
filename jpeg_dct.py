@@ -24,17 +24,20 @@ class BitReader:
         self.d = data; self.p = pos; self.buf = 0; self.n = 0
 
     def _fill(self):
-        if self.p >= len(self.d): return
-        b = self.d[self.p]; self.p += 1
-        if b == 0xFF:
-            nxt = self.d[self.p] if self.p < len(self.d) else 0
-            if nxt == 0x00:
-                self.p += 1
-            elif 0xD0 <= nxt <= 0xD7:
-                self.p += 1; self.buf = 0; self.n = 0; return
-            else:
-                return
-        self.buf = (self.buf << 8) | b; self.n += 8
+        # 一次取一个字节；遇填充 0x00 跳过，遇 marker 丢弃并停住
+        while self.p < len(self.d):
+            b = self.d[self.p]; self.p += 1
+            if b == 0xFF:
+                nxt = self.d[self.p] if self.p < len(self.d) else 0
+                if nxt == 0x00:
+                    self.p += 1
+                else:
+                    if 0xD0 <= nxt <= 0xD7:
+                        self.p += 1
+                    self.buf = 0; self.n = 0
+                    return
+            self.buf = (self.buf << 8) | b; self.n += 8
+            return
 
     def bit(self):
         if self.n == 0: self._fill()
@@ -49,6 +52,17 @@ class BitReader:
 
     def reset(self):
         self.buf = 0; self.n = 0
+
+    def skip_to_restart(self):
+        """丢弃对齐填充位，跳到下一个 RSTn marker 之后。"""
+        self.buf = 0; self.n = 0
+        d = self.d
+        while self.p + 1 < len(d):
+            if d[self.p] == 0xFF and 0xD0 <= d[self.p + 1] <= 0xD7:
+                self.p += 2
+                return True
+            self.p += 1
+        return False
 
 
 def _huff_table(counts, symbols):
@@ -116,7 +130,7 @@ def read_jpeg_dct(path):
     data = open(path, 'rb').read()
     assert data[:2] == b'\xff\xd8'
     p = 2
-    qtables = {}; huff = {}; huff_raw = {}; comps = None; w = h = 0
+    qtables = {}; huff = {}; huff_raw = {}; comps = None; w = h = 0; ri = 0
     while p < len(data):
         if data[p] != 0xFF: p += 1; continue
         m = data[p + 1]; p += 2
@@ -150,6 +164,8 @@ def read_jpeg_dct(path):
                 comps.append({'id': cid, 'h': hv >> 4, 'v': hv & 15, 'tq': tq, 'blocks': []})
         elif m == 0xC2:
             return None  # progressive 不支持
+        elif m == 0xDD:  # DRI：restart 间隔（MCU 数）
+            ri = struct.unpack_from('>H', seg, 0)[0] if len(seg) >= 2 else 0
         elif m == 0xDA:  # SOS
             ns = seg[0]
             sel = {}
@@ -218,8 +234,15 @@ def read_jpeg_dct(path):
 
     if _has_restart(data, p):
         br = BitReader(data, p)
+        mcu_i = 0
         for my in range(mcuy):
             for mx in range(mcux):
+                # restart 间隔到了：丢弃对齐填充位 + 跳过 RSTn + 清 DC 预测
+                if ri and mcu_i and mcu_i % ri == 0:
+                    br.skip_to_restart()
+                    for _k in preds:
+                        preds[_k] = 0
+                mcu_i += 1
                 for c in comps:
                     td, ta = sel[c['id']]
                     dct = huff.get((0, td)); act = huff.get((1, ta))
