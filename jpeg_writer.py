@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Baseline JPEG 写入器（最优 Huffman 两遍编码）。
+
+逐块自适应量化的落地方式：文件里只写一张最细的量化表（max AQF 那张），
+每个 tile 的系数先按自己的量化表量化/反量化，再除以最细表取整——
+解码端乘回最细表，得到的就是该 tile 自己的量化精度。逐块差异真实进文件。
+
+系数输入为 zigzag 序的已量化整数块 (N, 64)。
+"""
+import struct
+
+ZIGZAG = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
+          35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+
+
+def _category(v):
+    v = abs(v)
+    c = 0
+    while v:
+        c += 1
+        v >>= 1
+    return c
+
+
+def _optimal_table(freq):
+    """JPEG Annex C 最优 Huffman 表：返回 (counts[16], symbols)。"""
+    freq = list(freq) + [1]  # 伪符号保证全 1 码不出现
+    n = len(freq)
+    codesize = [0] * n
+    others = [-1] * n
+    while True:
+        v1 = -1; m1 = None
+        for i in range(n):
+            if freq[i] and (m1 is None or freq[i] <= m1):
+                m1 = freq[i]; v1 = i
+        v2 = -1; m2 = None
+        for i in range(n):
+            if freq[i] and i != v1 and (m2 is None or freq[i] <= m2):
+                m2 = freq[i]; v2 = i
+        if v2 == -1:
+            break
+        freq[v1] += freq[v2]
+        freq[v2] = 0
+        codesize[v1] += 1
+        while others[v1] != -1:
+            v1 = others[v1]
+            codesize[v1] += 1
+        others[v1] = v2
+        codesize[v2] += 1
+        while others[v2] != -1:
+            v2 = others[v2]
+            codesize[v2] += 1
+    bits = [0] * 33
+    for i in range(n):
+        if codesize[i]:
+            bits[codesize[i]] += 1
+    for length in range(32, 16, -1):
+        while bits[length] > 0:
+            j = length - 1
+            while bits[j] == 0:
+                j -= 1
+            bits[length] -= 2
+            bits[length - 1] += 1
+            bits[j + 1] += 2
+            bits[j] -= 1
+    # 去掉伪符号占的码
+    for length in range(16, 0, -1):
+        if bits[length] > 0:
+            bits[length] -= 1
+            break
+    counts = bits[1:17]
+    symbols = []
+    for length in range(1, 17):
+        for i in range(n - 1):
+            if codesize[i] == length:
+                symbols.append(i)
+    # 限长调整后符号数与 counts 可能不一致，按 counts 截取/补齐顺序
+    symbols = symbols[:sum(counts)]
+    return counts, symbols
+
+
+def _make_codes(counts, symbols):
+    code = [0] * 256
+    size = [0] * 256
+    c = 0; k = 0
+    for length in range(1, 17):
+        for _ in range(counts[length - 1]):
+            code[symbols[k]] = c
+            size[symbols[k]] = length
+            k += 1; c += 1
+        c <<= 1
+    return code, size
+
+
+class _BitWriter:
+    def __init__(self):
+        self.buf = bytearray()
+        self.acc = 0
+        self.n = 0
+
+    def put(self, code, size):
+        self.acc = (self.acc << size) | code
+        self.n += size
+        while self.n >= 8:
+            self.n -= 8
+            b = (self.acc >> self.n) & 0xFF
+            self.buf.append(b)
+            if b == 0xFF:
+                self.buf.append(0)
+        self.acc &= (1 << self.n) - 1
+
+    def flush(self):
+        if self.n:
+            pad = 8 - self.n
+            self.put((1 << pad) - 1, pad)
+
+
+class _ScanCtx:
+    def __init__(self):
+        self.freq = [0] * 256
+        self.code = None
+        self.size = None
+        self.bw = None  # None = 计数遍
+
+    def sym(self, s):
+        if self.bw is None:
+            self.freq[s] += 1
+        else:
+            self.bw.put(self.code[s], self.size[s])
+
+    def raw(self, v, size):
+        if self.bw is not None and size:
+            self.bw.put(v, size)
+
+
+def _encode_block(blk, prev_dc, dc, ac):
+    diff = int(blk[0]) - prev_dc
+    cat = min(_category(diff), 11)
+    dc.sym(cat)
+    if cat:
+        dc.raw(diff if diff >= 0 else diff + (1 << cat) - 1, cat)
+    r = 0
+    for k in range(1, 64):
+        v = int(blk[k])
+        if v == 0:
+            r += 1
+            continue
+        while r > 15:
+            ac.sym(0xF0)
+            r -= 16
+        cc = min(_category(v), 10)
+        ac.sym((r << 4) | cc)
+        ac.raw(v if v >= 0 else v + (1 << cc) - 1, cc)
+        r = 0
+    if r:
+        ac.sym(0x00)
+    return int(blk[0])
+
+
+def _w16(out, v):
+    out += struct.pack('>H', v)
+
+
+def _write_dqt(out, tq, q_nat):
+    out += b'\xff\xdb'
+    _w16(out, 67)
+    out.append(tq)
+    for k in range(64):
+        out.append(max(1, min(255, int(q_nat[ZIGZAG[k]]))))
+
+
+def _write_dht(out, tc_th, counts, symbols):
+    out += b'\xff\xc4'
+    _w16(out, 2 + 1 + 16 + len(symbols))
+    out.append(tc_th)
+    out += bytes(counts)
+    out += bytes(symbols)
+
+
+def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
+               q_luma_nat, q_chroma_nat, subsampling='4:2:0',
+               exif=None, icc_profile=None):
+    """y/cb/cr_blocks: (N,64) zigzag 序已量化系数，块网格行主序。
+
+    subsampling '4:2:0' 时色度块网格为亮度的 1/2 x 1/2（向上取整到 MCU）；
+    '4:4:4' 时三者同网格。
+    """
+    sub420 = subsampling != '4:4:4'
+    y_bw = (w + 7) // 8
+    y_bh = (h + 7) // 8
+    if sub420:
+        mcu_x = (y_bw + 1) // 2
+        mcu_y = (y_bh + 1) // 2
+        c_bw, c_bh = mcu_x, mcu_y
+    else:
+        mcu_x, mcu_y = y_bw, y_bh
+        c_bw, c_bh = y_bw, y_bh
+
+    def items():
+        for my in range(mcu_y):
+            for mx in range(mcu_x):
+                if sub420:
+                    for dy in range(2):
+                        for dx in range(2):
+                            by = min(my * 2 + dy, y_bh - 1)
+                            bx = min(mx * 2 + dx, y_bw - 1)
+                            yield 0, y_blocks[by * y_bw + bx]
+                    yield 1, cb_blocks[my * c_bw + mx]
+                    yield 2, cr_blocks[my * c_bw + mx]
+                else:
+                    yield 0, y_blocks[my * y_bw + mx]
+                    yield 1, cb_blocks[my * c_bw + mx]
+                    yield 2, cr_blocks[my * c_bw + mx]
+
+    def run(dc0, dc1, ac0, ac1):
+        prev = [0, 0, 0]
+        for comp, blk in items():
+            dc = dc0 if comp == 0 else dc1
+            ac = ac0 if comp == 0 else ac1
+            prev[comp] = _encode_block(blk, prev[comp], dc, ac)
+
+    out = bytearray(b'\xff\xd8')
+    # JFIF APP0
+    out += b'\xff\xe0'
+    _w16(out, 16)
+    out += b'JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00'
+    if exif:
+        seg = exif if exif[:6] == b'Exif\x00\x00' else b'Exif\x00\x00' + exif
+        out += b'\xff\xe1'
+        _w16(out, len(seg) + 2)
+        out += seg
+    if icc_profile:
+        # ICC APP2 分段（每段 <= 65519 字节）
+        chunk = 65519
+        total = (len(icc_profile) + chunk - 1) // chunk
+        for i in range(total):
+            part = icc_profile[i * chunk:(i + 1) * chunk]
+            seg = b'ICC_PROFILE\x00' + bytes([i + 1, total]) + part
+            out += b'\xff\xe2'
+            _w16(out, len(seg) + 2)
+            out += seg
+    _write_dqt(out, 0, q_luma_nat)
+    _write_dqt(out, 1, q_chroma_nat)
+    # SOF0
+    out += b'\xff\xc0'
+    _w16(out, 8 + 9)
+    out.append(8)
+    _w16(out, h); _w16(out, w)
+    out.append(3)
+    out += bytes([1, 0x22 if sub420 else 0x11, 0, 2, 0x11, 1, 3, 0x11, 1])
+    # 两遍最优 Huffman
+    dc0, dc1, ac0, ac1 = _ScanCtx(), _ScanCtx(), _ScanCtx(), _ScanCtx()
+    run(dc0, dc1, ac0, ac1)
+    for ctx, tc_th in ((dc0, 0x00), (ac0, 0x10), (dc1, 0x01), (ac1, 0x11)):
+        counts, symbols = _optimal_table(ctx.freq)
+        ctx.code, ctx.size = _make_codes(counts, symbols)
+        _write_dht(out, tc_th, counts, symbols)
+    # SOS
+    out += b'\xff\xda'
+    _w16(out, 6 + 6)
+    out.append(3)
+    out += bytes([1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0])
+    bw = _BitWriter()
+    for ctx in (dc0, dc1, ac0, ac1):
+        ctx.bw = bw
+    run(dc0, dc1, ac0, ac1)
+    bw.flush()
+    out += bw.buf
+    out += b'\xff\xd9'
+    with open(path, 'wb') as f:
+        f.write(out)
+    return len(out)
