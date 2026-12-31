@@ -1,0 +1,34 @@
+<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><style>
+*{margin:0;padding:0;box-sizing:border-box;font-family:"Segoe UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
+body{width:1280px;height:800px;overflow:hidden;background:#fbfbfc;color:#111}
+.winbar{height:40px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;font-size:13px}
+.winbtns span{display:inline-block;width:44px;text-align:center;font-size:12px;color:#888}
+.gear{width:38px;height:38px;border:1px solid #e2e6ec;background:#fff;border-radius:10px;text-align:center;line-height:38px;font-size:18px;color:#555}
+.card{background:#fff;border:1px solid #e6eaf0;border-radius:14px;padding:6px 22px;margin-bottom:16px}
+.row{display:flex;align-items:center;justify-content:space-between;padding:15px 0;border-bottom:1px solid #f0f2f5}
+.row:last-child{border-bottom:none}
+.t{font-size:15px}.d{font-size:12px;color:#999;margin-top:3px}
+.tog{width:46px;height:26px;border-radius:999px;background:#111;position:relative;flex:none}
+.tog:after{content:"";position:absolute;right:3px;top:3px;width:20px;height:20px;border-radius:50%;background:#fff}
+.tog.off{background:#d8dde5}.tog.off:after{right:auto;left:3px}
+.seg{display:inline-flex;background:#eef1f5;border-radius:999px;padding:3px;font-size:13px}
+.seg span{padding:6px 18px;color:#555}.seg .on{background:#111;color:#fff;border-radius:999px}
+input[type=range]{width:220px;accent-color:#111}
+.sec{font-size:12px;letter-spacing:2px;color:#999;margin:20px 4px 10px}
+</style></head><body>
+<div class="winbar"><div><b>DCT VisuLoss</b></div><div style="display:flex;align-items:center;gap:10px"><div class="gear">⚙</div><div class="winbtns"><span>—</span><span>▢</span><span>✕</span></div></div></div>
+<div style="padding:30px 90px;text-align:center">
+ <div style="font-size:34px;font-weight:650">照片变小，画质不变。</div>
+ <div style="color:#777;font-size:15px;margin:10px 0 32px">智能逐块量化 · 本地处理 · 不上传任何照片</div>
+ <div style="border:2px dashed #c9d4e2;border-radius:18px;background:#fff;padding:60px 0">
+   <div style="font-size:52px;color:#5b8def">▣</div>
+   <div style="font-size:19px;margin-top:14px">拖入照片或文件夹</div>
+   <div style="color:#999;font-size:13px;margin-top:8px">或点击选择 · JPG / PNG / WebP / HEIC</div></div>
+ <div style="display:inline-flex;background:#eef1f5;border-radius:999px;padding:4px;margin-top:32px;font-size:15px">
+   <span style="background:#111;color:#fff;border-radius:999px;padding:9px 30px">均衡</span>
+   <span style="padding:9px 30px;color:#555">强力</span><span style="padding:9px 30px;color:#555">极致</span></div>
+ <div style="display:flex;justify-content:center;gap:70px;margin-top:40px">
+   <div><div style="font-size:28px;font-weight:650;color:#0a7d42">-68%</div><div style="font-size:12px;color:#999;margin-top:3px">平均体积</div></div>
+   <div><div style="font-size:28px;font-weight:650">41.6 dB</div><div style="font-size:12px;color:#999;margin-top:3px">典型 PSNR</div></div>
+   <div><div style="font-size:28px;font-weight:650">100%</div><div style="font-size:12px;color:#999;margin-top:3px">本地处理</div></div></div>
+</div></body></html>
