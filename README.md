@@ -1,7 +1,7 @@
 # DCT VisuLoss
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.0.0-blue?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/Version-2.0.0-blue?style=flat-square" alt="version">
   <img src="https://img.shields.io/badge/Python-3.8+-green?style=flat-square" alt="python">
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/Platform-Windows-lightgrey?style=flat-square" alt="platform">
@@ -44,9 +44,9 @@ The secret? Both are JPEG. Both use DCT compression. The only difference is *how
 
 ## How It Works / 工作原理
 
-DCT VisuLoss implements the same optimization principle that power tools like TinyPNG and MozJPEG use — but as an open, local, free tool you control.
+DCT VisuLoss v2 adds a smart mode: instead of one fixed quality for the whole photo, it searches per tile for the strongest quantization that still looks identical — open, local, and free, with no uploads.
 
-DCT VisuLoss采用了与TinyPNG、MozJPEG等专业工具相同的优化原理——但它是开源的、本地运行的、完全免费的，数据不会上传到任何服务器。
+DCT VisuLoss v2 新增智能模式：不再全图用同一个质量，而是逐块搜索「刚好看不出损失」的最强量化——开源、本地、免费，数据不上传任何服务器。
 
 ### The DCT Pipeline / DCT压缩流程
 
@@ -130,6 +130,8 @@ highres_photo.jpg        Q85     2098 KB  →  2042 KB      1.0x    35.9 dB  ←
 
 ## Features / 功能特性
 
+- **Smart Mode / 智能模式** — Per-tile adaptive quantization: textured areas compress harder, flat areas stay conservative; already-compressed images are skipped automatically / 逐块自适应量化，纹理区压得狠、平坦区自动保守，已高度压缩的图自动跳过
+- **AQF Heatmap / 量化热力图** — Visualize how hard each tile was compressed / 把每块压得多狠画成热力图
 - **GUI Interface / 图形界面** — Visual preview, quality slider, batch processing / 可视化预览、质量滑块、批量处理
 - **CLI Mode / 命令行模式** — Scriptable, supports drag-and-drop / 可脚本化，支持拖拽
 - **Perceptual Quantization / 感知量化** — Smart frequency-aware compression / 基于人眼视觉的智能频率压缩
@@ -159,7 +161,11 @@ python dct_compressor.py
 ### CLI Usage / 命令行用法
 
 ```bash
-# Single image / 单张图片
+# Smart mode (recommended, no quality guessing) / 智能模式（推荐，不用猜质量）
+python dct_compressor.py --smart photo.jpg output.jpg
+python dct_compressor.py --smart --tier 1 --heatmap photo.jpg output.jpg
+
+# Single image, fixed quality / 单张图片，固定质量
 python dct_compressor.py photo.jpg 85 output.jpg
 
 # Batch / 批量处理
@@ -173,11 +179,20 @@ from dct_compressor import DCTCompressor
 
 compressor = DCTCompressor()
 
+# Smart mode / 智能模式
+result = compressor.compress_image(
+    input_path="photo.jpg",
+    output_path="compressed.jpg",
+    mode="smart",      # per-tile adaptive quantization / 逐块自适应量化
+    smart_tier=0,      # 0=balanced 1=strong 2=extreme / 0=均衡 1=强力 2=极致
+)
+
+# Or fixed quality with perceptual tables / 或固定质量 + 感知量化表
 result = compressor.compress_image(
     input_path="photo.jpg",
     output_path="compressed.jpg",
     quality=85,
-    use_perceptual=True   # recommended / 推荐开启
+    use_perceptual=True,
 )
 
 print(f"Original:    {result['original_size'] / 1024:.1f} KB")
@@ -203,7 +218,9 @@ print(f"PSNR:        {result['psnr']:.1f} dB")
 
 ```
 DCT-VisuLoss/
-├── dct_compressor.py    # Core engine + GUI / 核心引擎+图形界面
+├── dct_compressor.py    # GUI + CLI + quality mode / 图形界面+命令行+质量模式
+├── adaptive_engine.py   # Smart mode: per-tile adaptive quantization / 智能模式引擎
+├── jpeg_dct.py          # Reads source JPEG DCT coefficients / 源JPEG系数读取
 ├── DCTVisuLoss.vbs      # Windows launcher / Windows双击启动
 ├── run.bat              # Command line launcher / 命令行启动
 ├── cli.bat              # CLI mode / 命令行模式
@@ -269,11 +286,11 @@ A: Mathematically, no — it's lossy JPEG compression. But *visually* it is loss
 
 数学上不是——它仍然是有损JPEG压缩。但*视觉上*是无损的：差异低于人眼感知阈值（PSNR > 40dB）。真正的无损格式（PNG）无法达到网页所需的压缩率。
 
-**Q: How does this compare to TinyPNG / MozJPEG? / 与TinyPNG/MozJPEG相比如何？**
+**Q: How is smart mode different from a fixed quality? / 智能模式和固定质量有什么区别？**
 
-A: Similar underlying principle (optimized quantization tables). DCT VisuLoss gives you local control, custom quality presets, and batch processing without uploading files to a server.
+A: Fixed quality applies one quantization table to the whole photo. Smart mode scores every tile (block PSNR, block-boundary jumps, brightness ratio) and searches for the strongest quantization that still passes the visual threshold, so detailed areas shrink more while skies and skin tones stay clean. Everything runs locally.
 
-底层原理相似（优化量化表）。DCT VisuLoss的优势在于：完全本地运行、自定义质量预设、批量处理，且无需上传文件到服务器。
+固定质量是全图一张量化表；智能模式逐块打分（块PSNR、块边界跳变、亮度均值比），搜索刚好过视觉阈值的最强量化，细节区多压、天空和肤色区保干净。全部本地运行。
 
 **Q: What image formats are supported? / 支持哪些图片格式？**
 
