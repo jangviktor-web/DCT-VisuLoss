@@ -4,14 +4,22 @@
 
 直接读取源 JPEG 的 DCT 系数做反量化/再量化，避免从像素重算带来的二次损失。
 这里把 baseline (SOF0) JPEG 的 Huffman 流解出来，得到每个 8x8 块的量化系数。
+
+解码器为查表实现：64 位整数位缓冲 + 9 bit 主查表（长码走慢速回退），
+输出与逐 bit 参考实现逐系数一致（tests/test_dct_equivalence.py 覆盖）。
+带 restart marker 的文件走逐 bit 回退路径，保持原语义。
 """
 import struct
 
 ZIGZAG = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
           35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
 
+_MASK64 = (1 << 64) - 1
+_LUT_BITS = 9
+
 
 class BitReader:
+    """逐 bit 参考实现（restart marker 文件的回退路径）。"""
     def __init__(self, data, pos):
         self.d = data; self.p = pos; self.buf = 0; self.n = 0
 
@@ -44,27 +52,60 @@ class BitReader:
 
 
 def _huff_table(counts, symbols):
-    table = {}
+    """返回 (lut, slow): lut 为 2^9 项 (symbol, length) 或 None；slow 为 {(length, code): symbol}。"""
+    lut = [None] * (1 << _LUT_BITS)
+    slow = {}
     code = 0; k = 0
     for length in range(1, 17):
         for _ in range(counts[length - 1]):
-            table[(length, code)] = symbols[k]; k += 1; code += 1
+            sym = symbols[k]; k += 1
+            if length <= _LUT_BITS:
+                start = code << (_LUT_BITS - length)
+                entry = (sym, length)
+                for i in range(start, start + (1 << (_LUT_BITS - length))):
+                    lut[i] = entry
+            else:
+                slow[(length, code)] = sym
+            code += 1
         code <<= 1
-    return table
+    return lut, slow
 
 
-def _decode_huff(br, table):
+def _decode_huff_slow(br, table):
+    _, slow = table
     code = 0
     for length in range(1, 17):
         code = (code << 1) | br.bit()
-        v = table.get((length, code))
+        v = slow.get((length, code))
         if v is not None: return v
+        # 短码不在 slow 里；回退路径只用于 restart 文件，短码需查 lut 反推
+        if length <= _LUT_BITS:
+            lut = table[0]
+            entry = lut[code << (_LUT_BITS - length)]
+            if entry is not None and entry[1] == length:
+                return entry[0]
     return 0
 
 
 def _extend(v, s):
     if s == 0: return 0
     return v if v >= (1 << (s - 1)) else v - (1 << s) + 1
+
+
+def _has_restart(data, start):
+    """扫描段内是否存在 restart marker（FFD0-FFD7，非填充字节）。"""
+    i = data.find(b'\xff', start)
+    while i != -1 and i + 1 < len(data):
+        nxt = data[i + 1]
+        if 0xD0 <= nxt <= 0xD7:
+            return True
+        if nxt == 0x00:
+            i = data.find(b'\xff', i + 2)
+        elif nxt == 0xFF:
+            i = data.find(b'\xff', i + 1)
+        else:
+            return False  # 其它 marker = 扫描结束
+    return False
 
 
 def read_jpeg_dct(path):
@@ -114,42 +155,124 @@ def read_jpeg_dct(path):
             for c in range(ns):
                 cs = seg[1 + c * 2]; td = seg[2 + c * 2] >> 4; ta = seg[2 + c * 2] & 15
                 sel[cs] = (td, ta)
-            # scan data starts right after this segment (p)
             break
     if comps is None: return None
 
-    br = BitReader(data, p)
     hmax = max(c['h'] for c in comps); vmax = max(c['v'] for c in comps)
     mcux = (w + 8 * hmax - 1) // (8 * hmax)
     mcuy = (h + 8 * vmax - 1) // (8 * vmax)
-
     preds = {c['id']: 0 for c in comps}
+
+    if _has_restart(data, p):
+        br = BitReader(data, p)
+        for my in range(mcuy):
+            for mx in range(mcux):
+                for c in comps:
+                    td, ta = sel[c['id']]
+                    dct = huff.get((0, td)); act = huff.get((1, ta))
+                    for by in range(c['v']):
+                        for bx in range(c['h']):
+                            blk = [0] * 64
+                            s = _decode_huff_slow(br, dct)
+                            diff = _extend(br.bits(s), s) if s else 0
+                            preds[c['id']] += diff
+                            blk[0] = preds[c['id']]
+                            k = 1
+                            while k < 64:
+                                rs = _decode_huff_slow(br, act)
+                                r = rs >> 4; s2 = rs & 15
+                                if s2 == 0:
+                                    if r == 15: k += 16; continue
+                                    break
+                                k += r
+                                if k >= 64: break
+                                blk[k] = _extend(br.bits(s2), s2)
+                                k += 1
+                            c['blocks'].append(blk)
+        return {'width': w, 'height': h, 'comps': comps, 'qtables': qtables}
+
+    # 快速路径：64 位位缓冲（左对齐）+ 9 bit 查表
+    buf = 0; nbits = 0; pos = p; dlen = len(data)
+
+    def refill():
+        nonlocal buf, nbits, pos
+        while nbits <= 56 and pos < dlen:
+            b = data[pos]; pos += 1
+            if b == 0xFF:
+                nxt = data[pos] if pos < dlen else 0
+                if nxt == 0x00:
+                    pos += 1
+                elif nxt == 0xFF:
+                    continue
+                else:
+                    pos = dlen  # 扫描结束 marker
+                    break
+            buf |= b << (56 - nbits)
+            nbits += 8
+
+    def decode(table):
+        nonlocal buf, nbits
+        if nbits < 16:
+            refill()
+        entry = table[0][buf >> (64 - _LUT_BITS)]
+        if entry is not None:
+            sym, length = entry
+            buf = (buf << length) & _MASK64
+            nbits -= length
+            return sym
+        # 长码慢速回退：逐 bit 累积
+        slow = table[1]
+        code = 0
+        for length in range(1, 17):
+            if nbits == 0:
+                refill()
+                if nbits == 0:
+                    return 0
+            code = (code << 1) | (buf >> 63)
+            buf = (buf << 1) & _MASK64
+            nbits -= 1
+            if length > _LUT_BITS:
+                v = slow.get((length, code))
+                if v is not None:
+                    return v
+        return 0
+
+    def bits(k):
+        nonlocal buf, nbits
+        if nbits < k:
+            refill()
+        v = buf >> (64 - k)
+        buf = (buf << k) & _MASK64
+        nbits -= k
+        return v
+
     for my in range(mcuy):
         for mx in range(mcux):
             for c in comps:
                 td, ta = sel[c['id']]
                 dct = huff.get((0, td)); act = huff.get((1, ta))
+                cid = c['id']; blocks = c['blocks']
                 for by in range(c['v']):
                     for bx in range(c['h']):
                         blk = [0] * 64
-                        s = _decode_huff(br, dct)
-                        diff = _extend(br.bits(s), s) if s else 0
-                        preds[c['id']] += diff
-                        blk[0] = preds[c['id']]
+                        s = decode(dct)
+                        if s:
+                            v = bits(s)
+                            preds[cid] += v if v >= (1 << (s - 1)) else v - (1 << s) + 1
+                        blk[0] = preds[cid]
                         k = 1
                         while k < 64:
-                            rs = _decode_huff(br, act)
+                            rs = decode(act)
                             r = rs >> 4; s2 = rs & 15
                             if s2 == 0:
                                 if r == 15: k += 16; continue
                                 break
                             k += r
                             if k >= 64: break
-                            blk[k] = _extend(br.bits(s2), s2)
+                            v = bits(s2)
+                            blk[k] = v if v >= (1 << (s2 - 1)) else v - (1 << s2) + 1
                             k += 1
-                        c['blocks'].append(blk)
-    for c in comps:
-        c['blocks'] = [[blk[ZIGZAG.index(i)] if False else blk[i] for i in range(64)] for blk in c['blocks']]
+                        blocks.append(blk)
     return {'width': w, 'height': h, 'comps': comps, 'qtables': qtables}
 
 
