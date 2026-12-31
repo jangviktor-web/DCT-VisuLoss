@@ -7,7 +7,9 @@ import numpy as np
 import jpeg_dct
 
 def _hash(r):
-    return hashlib.sha256(json.dumps([c['blocks'] for c in r['comps']]).encode()).hexdigest()
+    h=hashlib.sha256()
+    for c in r['comps']: h.update(np.asarray(c['blocks']).tobytes())
+    return h.hexdigest()
 
 def main():
     rng = np.random.default_rng(42)
