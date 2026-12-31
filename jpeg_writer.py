@@ -134,27 +134,26 @@ class _ScanCtx:
             self.bw.put(v, size)
 
 
-def _encode_block(blk, prev_dc, dc, ac):
+def _block_symbols(blk, prev_dc, dc_id, ac_id, out):
+    """把一个块编码成符号流 (ctx_id, symbol, raw_value, raw_size)，只遍历非零系数。"""
     diff = int(blk[0]) - prev_dc
-    cat = min(_category(diff), 11)
-    dc.sym(cat)
-    if cat:
-        dc.raw(diff if diff >= 0 else diff + (1 << cat) - 1, cat)
+    cat = min(abs(diff).bit_length(), 11)
+    out.append((dc_id, cat, diff if diff >= 0 else diff + (1 << cat) - 1, cat))
+    # 非零位置（跳过 DC）
+    nz = [k for k in range(1, 64) if blk[k]]
     r = 0
-    for k in range(1, 64):
+    prev_k = 1
+    for k in nz:
+        r = k - prev_k
         v = int(blk[k])
-        if v == 0:
-            r += 1
-            continue
         while r > 15:
-            ac.sym(0xF0)
+            out.append((ac_id, 0xF0, 0, 0))
             r -= 16
-        cc = min(_category(v), 10)
-        ac.sym((r << 4) | cc)
-        ac.raw(v if v >= 0 else v + (1 << cc) - 1, cc)
-        r = 0
-    if r:
-        ac.sym(0x00)
+        cc = min(abs(v).bit_length(), 10)
+        out.append((ac_id, (r << 4) | cc, v if v >= 0 else v + (1 << cc) - 1, cc))
+        prev_k = k + 1
+    if prev_k < 64:
+        out.append((ac_id, 0x00, 0, 0))
     return int(blk[0])
 
 
@@ -213,12 +212,13 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
                     yield 1, cb_blocks[my * c_bw + mx]
                     yield 2, cr_blocks[my * c_bw + mx]
 
-    def run(dc0, dc1, ac0, ac1):
-        prev = [0, 0, 0]
-        for comp, blk in items():
-            dc = dc0 if comp == 0 else dc1
-            ac = ac0 if comp == 0 else ac1
-            prev[comp] = _encode_block(blk, prev[comp], dc, ac)
+    # 单遍生成符号流，计数与写出共用（不再编码两遍）
+    symbols_stream = []
+    prev = [0, 0, 0]
+    for comp, blk in items():
+        dc_id = 0 if comp == 0 else 2
+        ac_id = 1 if comp == 0 else 3
+        prev[comp] = _block_symbols(blk, prev[comp], dc_id, ac_id, symbols_stream)
 
     out = bytearray(b'\xff\xd8')
     # JFIF APP0
@@ -250,9 +250,10 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
     out.append(3)
     out += bytes([1, 0x22 if sub420 else 0x11, 0, 2, 0x11, 1, 3, 0x11, 1])
     # 两遍最优 Huffman
-    dc0, dc1, ac0, ac1 = _ScanCtx(), _ScanCtx(), _ScanCtx(), _ScanCtx()
-    run(dc0, dc1, ac0, ac1)
-    for ctx, tc_th in ((dc0, 0x00), (ac0, 0x10), (dc1, 0x01), (ac1, 0x11)):
+    ctxs = [_ScanCtx() for _ in range(4)]  # dc0, ac0, dc1, ac1
+    for ctx_id, sym, _raw, _sz in symbols_stream:
+        ctxs[ctx_id].freq[sym] += 1
+    for ctx, tc_th in zip(ctxs, (0x00, 0x10, 0x01, 0x11)):
         counts, symbols = _optimal_table(ctx.freq)
         ctx.code, ctx.size = _make_codes(counts, symbols)
         _write_dht(out, tc_th, counts, symbols)
@@ -262,9 +263,12 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
     out.append(3)
     out += bytes([1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0])
     bw = _BitWriter()
-    for ctx in (dc0, dc1, ac0, ac1):
-        ctx.bw = bw
-    run(dc0, dc1, ac0, ac1)
+    codes = [c.code for c in ctxs]
+    sizes = [c.size for c in ctxs]
+    for ctx_id, sym, raw, sz in symbols_stream:
+        bw.put(codes[ctx_id][sym], sizes[ctx_id][sym])
+        if sz:
+            bw.put(raw, sz)
     bw.flush()
     out += bw.buf
     out += b'\xff\xd9'
