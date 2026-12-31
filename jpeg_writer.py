@@ -10,6 +10,8 @@
 """
 import struct
 
+import numpy as np
+
 ZIGZAG = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
           35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
 
@@ -212,13 +214,55 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
                     yield 1, cb_blocks[my * c_bw + mx]
                     yield 2, cr_blocks[my * c_bw + mx]
 
-    # 单遍生成符号流，计数与写出共用（不再编码两遍）
+    # 可选原生路径：频次统计 + 编码在 JIT 内核完成，输出与 Python 路径一致
+    _native = None
+    try:
+        from native_kernels import HAVE_NUMBA, writer_freq_native, writer_encode_native
+        if HAVE_NUMBA:
+            yb = np.asarray(y_blocks, dtype=np.int64).reshape(-1, 64)
+            cbb = np.asarray(cb_blocks, dtype=np.int64).reshape(-1, 64)
+            crb = np.asarray(cr_blocks, dtype=np.int64).reshape(-1, 64)
+            my, mx = np.mgrid[0:mcu_y, 0:mcu_x]
+            if sub420:
+                y_idx = []
+                for dy in range(2):
+                    for dx in range(2):
+                        by = np.minimum(my * 2 + dy, y_bh - 1)
+                        bx = np.minimum(mx * 2 + dx, y_bw - 1)
+                        y_idx.append((by * y_bw + bx).ravel())
+                c_idx = (my * c_bw + mx).ravel()
+                per = 6
+                seq_blocks = np.empty((mcu_x * mcu_y * per, 64), dtype=np.int64)
+                seq_comp = np.empty(mcu_x * mcu_y * per, dtype=np.int64)
+                for j in range(4):
+                    seq_blocks[j::per] = yb[y_idx[j]]
+                    seq_comp[j::per] = 0
+                seq_blocks[4::per] = cbb[c_idx]
+                seq_comp[4::per] = 1
+                seq_blocks[5::per] = crb[c_idx]
+                seq_comp[5::per] = 2
+            else:
+                idx = (my * y_bw + mx).ravel()
+                seq_blocks = np.empty((len(idx) * 3, 64), dtype=np.int64)
+                seq_comp = np.empty(len(idx) * 3, dtype=np.int64)
+                seq_blocks[0::3] = yb[idx]
+                seq_comp[0::3] = 0
+                seq_blocks[1::3] = cbb[idx]
+                seq_comp[1::3] = 1
+                seq_blocks[2::3] = crb[idx]
+                seq_comp[2::3] = 2
+            seq_blocks = np.ascontiguousarray(seq_blocks)
+            freq = writer_freq_native(seq_comp, seq_blocks)
+            _native = (seq_comp, seq_blocks, freq, writer_encode_native)
+    except Exception:
+        _native = None
     symbols_stream = []
-    prev = [0, 0, 0]
-    for comp, blk in items():
-        dc_id = 0 if comp == 0 else 2
-        ac_id = 1 if comp == 0 else 3
-        prev[comp] = _block_symbols(blk, prev[comp], dc_id, ac_id, symbols_stream)
+    if _native is None:
+        prev = [0, 0, 0]
+        for comp, blk in items():
+            dc_id = 0 if comp == 0 else 2
+            ac_id = 1 if comp == 0 else 3
+            prev[comp] = _block_symbols(blk, prev[comp], dc_id, ac_id, symbols_stream)
 
     out = bytearray(b'\xff\xd8')
     # JFIF APP0
@@ -251,8 +295,12 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
     out += bytes([1, 0x22 if sub420 else 0x11, 0, 2, 0x11, 1, 3, 0x11, 1])
     # 两遍最优 Huffman
     ctxs = [_ScanCtx() for _ in range(4)]  # dc0, ac0, dc1, ac1
-    for ctx_id, sym, _raw, _sz in symbols_stream:
-        ctxs[ctx_id].freq[sym] += 1
+    if _native is not None:
+        for i in range(4):
+            ctxs[i].freq = [int(v) for v in _native[2][i]]
+    else:
+        for ctx_id, sym, _raw, _sz in symbols_stream:
+            ctxs[ctx_id].freq[sym] += 1
     for ctx, tc_th in zip(ctxs, (0x00, 0x10, 0x01, 0x11)):
         counts, symbols = _optimal_table(ctx.freq)
         ctx.code, ctx.size = _make_codes(counts, symbols)
@@ -262,15 +310,27 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
     _w16(out, 6 + 6)
     out.append(3)
     out += bytes([1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0])
-    bw = _BitWriter()
-    codes = [c.code for c in ctxs]
-    sizes = [c.size for c in ctxs]
-    for ctx_id, sym, raw, sz in symbols_stream:
-        bw.put(codes[ctx_id][sym], sizes[ctx_id][sym])
-        if sz:
-            bw.put(raw, sz)
-    bw.flush()
-    out += bw.buf
+    if _native is not None:
+        codes_arr = np.zeros((4, 256), dtype=np.int64)
+        sizes_arr = np.zeros((4, 256), dtype=np.int64)
+        for i, c in enumerate(ctxs):
+            for sym in range(256):
+                if c.size[sym]:
+                    codes_arr[i, sym] = c.code[sym]
+                    sizes_arr[i, sym] = c.size[sym]
+        buf = np.empty(len(_native[0]) * 64 * 2 + 1024, dtype=np.uint8)
+        n = _native[3](_native[0], _native[1], codes_arr, sizes_arr, buf)
+        out += buf[:n].tobytes()
+    else:
+        bw = _BitWriter()
+        codes = [c.code for c in ctxs]
+        sizes = [c.size for c in ctxs]
+        for ctx_id, sym, raw, sz in symbols_stream:
+            bw.put(codes[ctx_id][sym], sizes[ctx_id][sym])
+            if sz:
+                bw.put(raw, sz)
+        bw.flush()
+        out += bw.buf
     out += b'\xff\xd9'
     with open(path, 'wb') as f:
         f.write(out)
