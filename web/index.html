@@ -5,25 +5,79 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DCT-VisuLoss 本地压缩</title>
 <style>
-  body { font-family: system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #1a1d21; }
-  main { max-width: 720px; margin: 0 auto; padding: 32px 16px; }
-  h1 { font-size: 22px; margin: 0 0 4px; }
-  .sub { color: #6b7280; font-size: 14px; margin-bottom: 20px; }
-  #drop { border: 2px dashed #c3cad4; border-radius: 16px; background: #fff;
-          padding: 56px 16px; text-align: center; cursor: pointer; transition: .15s; }
-  #drop.over { border-color: #2563eb; background: #eff6ff; }
-  #drop .big { font-size: 17px; font-weight: 600; }
-  #drop .small { color: #6b7280; font-size: 13px; margin-top: 6px; }
-  .row { display: flex; gap: 12px; align-items: center; margin: 16px 0; flex-wrap: wrap; }
-  select, button { font-size: 14px; padding: 8px 18px; border-radius: 999px; border: 1px solid #e3e6ea; background: #f0f0f2; color: #111; cursor: pointer; }
-  button.primary { background: #111; color: #fff; border-color: #111; font-weight: 600; padding: 11px 34px; }
-  button:disabled { opacity: .5; cursor: default; }
-  #bar { height: 6px; background: #e5e7eb; border-radius: 3px; overflow: hidden; display: none; }
-  #bar > div { height: 100%; width: 0; background: #2563eb; transition: width .1s; }
-  #result { display: none; background: #fff; border-radius: 16px; padding: 16px; margin-top: 16px; }
-  #result img { max-width: 100%; border-radius: 8px; }
-  .stats { font-size: 14px; margin: 10px 0; line-height: 1.7; }
-  .stats b { color: #16a34a; }
+*{margin:0;box-sizing:border-box;font-family:system-ui,"Segoe UI","Microsoft YaHei",sans-serif}
+body{background:#fbfbfc;color:#111;min-height:100vh}
+main{max-width:1080px;margin:0 auto;padding:18px 48px 30px}
+.topbar{display:flex;align-items:center;gap:14px}
+.brand{font-weight:700;font-size:15px}
+.sp{flex:1}
+.gearbtn{height:40px;padding:0 20px;border:1.5px solid #111;border-radius:999px;background:#fff;font-size:14.5px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:8px}
+.gearbtn .gi{font-size:19px}
+h1{font-size:34px;text-align:center;margin-top:26px}
+.sub{text-align:center;color:#999;margin-top:8px;font-size:14px}
+.drop{margin:28px auto 0;max-width:900px;min-height:210px;border:2px dashed #d5d9e0;border-radius:20px;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;cursor:pointer;transition:.15s;padding:30px}
+.drop.over{border-color:#111;background:#f4f4f6}
+.drop .plus{width:56px;height:56px;border-radius:50%;background:#111;color:#fff;font-size:30px;font-weight:300;display:flex;align-items:center;justify-content:center}
+.drop .t{font-size:18px;font-weight:600}
+.drop .h{color:#aaa;font-size:13px}
+.seg{display:inline-flex;background:#f0f0f2;border-radius:999px;padding:3px;gap:2px}
+.seg button{border:none;background:transparent;color:#888;padding:8px 30px;border-radius:999px;font-size:14px;cursor:pointer}
+.seg button.on{background:#111;color:#fff;font-weight:600}
+.seg button:disabled{color:#ccc;cursor:default}
+.segwrap{display:flex;justify-content:center;margin-top:24px}
+.queue{max-width:900px;margin:22px auto 0;display:flex;flex-direction:column;gap:8px}
+.qitem{display:flex;align-items:center;gap:14px;background:#fff;border:1px solid #e6eaf0;border-radius:12px;padding:8px 14px}
+.qitem img{width:56px;height:42px;object-fit:cover;border-radius:6px;background:#f0f0f2}
+.qitem .meta{flex:1;min-width:0}
+.qitem .name{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qitem .detail{font-size:12px;color:#888;margin-top:2px}
+.qitem .status{font-size:13px;color:#888;white-space:nowrap}
+.qitem .status.done{color:#0a7d42;font-weight:600}
+.qitem .status.fail{color:#d33}
+.xbtn{border:none;background:transparent;color:#aaa;font-size:15px;cursor:pointer;width:28px;height:28px}
+.xbtn:hover{color:#d33}
+.dlbtn{border:1px solid #111;background:#111;color:#fff;border-radius:999px;padding:6px 18px;font-size:13px;cursor:pointer;white-space:nowrap}
+.bar{max-width:900px;margin:18px auto 0;height:7px;background:#e8ecf1;border-radius:4px;overflow:hidden;display:none}
+.bar>div{height:100%;width:0;background:#111;border-radius:4px;transition:width .15s}
+.actions{display:flex;justify-content:center;gap:16px;margin-top:26px;flex-wrap:wrap}
+.btn{padding:12px 40px;border-radius:999px;background:#fff;border:1px solid #e3e6ea;font-size:15px;cursor:pointer;color:#111}
+.btn.dark{background:#111;color:#fff;border-color:#111;font-weight:600}
+.btn:disabled{opacity:.45;cursor:default}
+.statusline{text-align:center;color:#999;font-size:13px;margin-top:14px;min-height:18px}
+.stats{display:flex;justify-content:center;gap:110px;margin-top:36px;text-align:center;flex-wrap:wrap}
+.stats .n{font-size:28px;font-weight:700}
+.stats .g{color:#0a7d42}
+.stats .c{color:#aaa;font-size:12px;margin-top:4px;letter-spacing:1px}
+/* 设置页 D 样式 */
+.page{display:none}.page.active{display:block}
+.setwrap{max-width:760px;margin:0 auto}
+.sethead{display:flex;align-items:center;gap:14px;margin:8px 0 6px}
+.backbtn{width:38px;height:38px;border:1px solid #e2e6ec;border-radius:10px;background:#fff;font-size:17px;cursor:pointer}
+.sethead h2{font-size:25px}
+.sec{font-size:12px;color:#999;letter-spacing:2px;margin:24px 4px 10px;font-weight:600}
+.card{background:#fff;border:1px solid #eceef1;border-radius:16px;overflow:hidden}
+.row{display:flex;align-items:center;gap:16px;padding:16px 22px;border-bottom:1px solid #f0f2f5}
+.row:last-child{border-bottom:none}
+.row .txt{flex:1}
+.row .title{font-size:15px}
+.row .desc{font-size:12px;color:#999;margin-top:3px}
+.row.disabled{opacity:.45}
+.switch{width:52px;height:30px;border-radius:999px;background:#d9dce1;position:relative;cursor:pointer;flex:none;transition:background .18s;border:none;padding:0}
+.switch .thumb{position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:left .18s}
+.switch.on{background:#111}
+.switch.on .thumb{left:25px}
+.switch:disabled{opacity:.4;cursor:default}
+.sliderwrap{display:flex;align-items:center;gap:14px}
+.valpill{background:#f0f0f2;font-weight:700;border-radius:999px;padding:4px 12px;font-size:14px;min-width:52px;text-align:center}
+input[type=range]{-webkit-appearance:none;appearance:none;width:230px;height:5px;border-radius:3px;background:linear-gradient(to right,#111 var(--fill,85%),#e3e6ea var(--fill,85%));outline:none;cursor:pointer}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#111;border:3px solid #fff;box-shadow:0 1px 5px rgba(0,0,0,.3)}
+input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#111;border:3px solid #fff;box-shadow:0 1px 5px rgba(0,0,0,.3)}
+input[type=range]:disabled{opacity:.4;cursor:default}
+.textin{background:#f2f4f7;border:1px solid #e2e6ec;border-radius:8px;padding:8px 12px;font-size:14px;width:180px}
+select.sel{background:#f0f0f2;border:1px solid #e3e6ea;border-radius:999px;padding:8px 16px;font-size:14px;cursor:pointer}
+.numin{background:#f2f4f7;border:1px solid #e2e6ec;border-radius:8px;padding:8px 10px;font-size:14px;width:100px}
+.langseg button{padding:8px 18px}
+@media(max-width:760px){main{padding:14px 16px 26px}.stats{gap:44px}h1{font-size:26px}}
 </style>
 </head>
 <body>
@@ -45,115 +99,428 @@ if (window.__TAURI__) {
 </script>
 
 <main>
-  <h1>DCT-VisuLoss 图片压缩</h1>
-  <div class="sub">纯浏览器本地处理，图片不上传服务器。逐块自适应量化，画质优先。</div>
-  <div id="drop">
-    <div class="big">拖放图片到这里，或点击选择</div>
-    <div class="small">支持 JPG / PNG / WebP / BMP，批量逐张处理</div>
+<!-- 主界面 -->
+<section id="page-main" class="page active">
+  <div class="topbar"><span class="brand">DCT VisuLoss</span><span class="sp"></span>
+    <button class="gearbtn" id="open-settings"><span class="gi">⚙</span><span data-i18n="settings">设置</span></button></div>
+  <h1 data-i18n="headline">照片变小，画质不变。</h1>
+  <div class="sub" data-i18n="sub">智能逐块量化 · 本地处理 · 不上传任何照片</div>
+  <div class="drop" id="drop">
+    <div class="plus">+</div>
+    <div class="t" data-i18n="drop">拖入照片或文件夹</div>
+    <div class="h" data-i18n="drop_hint">或点击选择 · JPG / PNG / WebP / BMP / TIFF</div>
   </div>
   <input type="file" id="file" accept="image/*" multiple hidden>
-  <div class="row">
-    <label>档位
-      <select id="tier">
-        <option value="0">均衡</option>
-        <option value="1">强力</option>
-        <option value="2">极致</option>
-      </select>
-    </label>
-    <label>色度
-      <select id="sub">
-        <option value="4:2:0">4:2:0（更小）</option>
-        <option value="4:4:4">4:4:4（保色）</option>
-      </select>
-    </label>
+  <div class="segwrap"><div class="seg" id="tier-seg"></div></div>
+  <div class="queue" id="queue"></div>
+  <div class="bar" id="bar"><div></div></div>
+  <div class="actions">
+    <button class="btn" id="add-btn" data-i18n="add">添加照片</button>
+    <button class="btn" id="clear-btn" data-i18n="clear">清空</button>
+    <button class="btn dark" id="start-btn" data-i18n="start">开始优化</button>
+    <button class="btn" id="cancel-btn" data-i18n="cancel" style="display:none">取消</button>
+    <button class="btn" id="download-all" data-i18n="download_all" style="display:none">全部下载</button>
   </div>
-  <div id="bar"><div></div></div>
-  <div id="result">
-    <img id="preview" alt="">
-    <div class="stats" id="stats"></div>
-    <button class="primary" id="download">下载压缩后图片</button>
+  <div class="statusline" id="statusline"></div>
+  <div class="stats">
+    <div><div class="n g" id="stat-reduction">-68%</div><div class="c" data-i18n="avg_size">平均体积</div></div>
+    <div><div class="n" id="stat-psnr">41.6 dB</div><div class="c" data-i18n="psnr">典型 PSNR</div></div>
+    <div><div class="n" id="stat-saved">0 B</div><div class="c" data-i18n="total_saved">累计节省</div></div>
   </div>
+</section>
+
+<!-- 设置页 -->
+<section id="page-settings" class="page">
+  <div class="setwrap">
+    <div class="sethead"><button class="backbtn" id="back-btn">←</button><h2 data-i18n="settings">设置</h2></div>
+
+    <div class="sec" data-i18n="sec_compress">压缩</div>
+    <div class="card">
+      <div class="row"><div class="txt"><div class="title" data-i18n="mode">压缩模式</div><div class="desc" data-i18n="mode_desc">智能逐块量化，或传统质量模式</div></div>
+        <div class="seg" id="mode-seg"></div></div>
+      <div class="row" id="row-tier"><div class="txt"><div class="title" data-i18n="tier">智能档位</div><div class="desc" data-i18n="tier_desc">均衡画质优先，极致体积优先</div></div>
+        <div class="seg" id="set-tier-seg"></div></div>
+      <div class="row" id="row-quality"><div class="txt"><div class="title" data-i18n="quality">质量模式滑杆</div><div class="desc" data-i18n="quality_desc">仅质量模式生效，默认 85</div></div>
+        <div class="sliderwrap"><span class="valpill" id="quality-val">85</span>
+        <input type="range" id="quality-slider" min="1" max="100" value="85"></div></div>
+      <div class="row" id="row-perceptual"><div class="txt"><div class="title" data-i18n="perceptual">感知量化</div><div class="desc" data-i18n="perceptual_desc">质量模式下按人眼敏感度分配量化（网页版以画布编码近似）</div></div>
+        <button class="switch" id="sw-perceptual"><span class="thumb"></span></button></div>
+    </div>
+
+    <div class="sec" data-i18n="sec_protect">画质保护</div>
+    <div class="card">
+      <div class="row"><div class="txt"><div class="title" data-i18n="skip_highly">已高度压缩自动跳过</div><div class="desc" data-i18n="skip_highly_desc">源图量化表已很粗时不再重复压缩</div></div>
+        <button class="switch" id="sw-skip"><span class="thumb"></span></button></div>
+      <div class="row"><div class="txt"><div class="title" data-i18n="keep_larger">压完变大保留原图</div><div class="desc" data-i18n="keep_larger_desc">优化后不比原图小时放弃输出</div></div>
+        <button class="switch" id="sw-keep"><span class="thumb"></span></button></div>
+      <div class="row"><div class="txt"><div class="title" data-i18n="protect444">文字截图保护 4:4:4</div><div class="desc" data-i18n="protect444_desc">关闭色度子采样，防文字色边（体积略增）</div></div>
+        <button class="switch" id="sw-444"><span class="thumb"></span></button></div>
+      <div class="row"><div class="txt"><div class="title" data-i18n="exif">保留 EXIF / ICC</div><div class="desc" data-i18n="exif_desc">拍摄信息随输出保留</div></div>
+        <button class="switch" id="sw-exif"><span class="thumb"></span></button></div>
+    </div>
+
+    <div class="sec" data-i18n="sec_output">输出</div>
+    <div class="card">
+      <div class="row"><div class="txt"><div class="title" data-i18n="suffix">文件名后缀</div><div class="desc" data-i18n="suffix_desc">下载时追加，如 photo_optimized.jpg</div></div>
+        <input class="textin" id="suffix-input" value="_optimized"></div>
+      <div class="row"><div class="txt"><div class="title" data-i18n="auto_download">完成后自动下载</div><div class="desc" data-i18n="auto_download_desc">每张优化完成立即下载</div></div>
+        <button class="switch" id="sw-autodl"><span class="thumb"></span></button></div>
+    </div>
+
+    <div class="sec" data-i18n="sec_general">通用</div>
+    <div class="card">
+      <div class="row"><div class="txt"><div class="title" data-i18n="language">界面语言</div><div class="desc" data-i18n="language_desc">切换后立即生效</div></div>
+        <div class="seg langseg" id="lang-seg"></div></div>
+      <div class="row"><div class="txt"><div class="title" data-i18n="resize">尺寸调整</div><div class="desc" data-i18n="resize_desc">导出时按规则缩放（不放大）</div></div>
+        <select class="sel" id="resize-sel"></select>
+        <input class="numin" id="resize-num" type="number" min="16" max="20000" value="1600"></div>
+      <div class="row"><div class="txt"><div class="title" data-i18n="warn_replace">覆盖前提醒</div><div class="desc" data-i18n="warn_replace_desc">全部下载前弹出确认</div></div>
+        <button class="switch" id="sw-warn"><span class="thumb"></span></button></div>
+    </div>
+  </div>
+</section>
 </main>
+
 <script src="engine.js"></script>
 <script>
-const drop = document.getElementById('drop');
-const fileInput = document.getElementById('file');
-const bar = document.getElementById('bar');
-const barFill = bar.querySelector('div');
-let downloadUrl = null, downloadName = 'compressed.jpg';
-
-drop.onclick = () => fileInput.click();
-drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
-drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); handleFiles(e.dataTransfer.files); };
-fileInput.onchange = () => handleFiles(fileInput.files);
-
-async function handleFiles(files) {
-  for (const file of files) await compressFile(file);
-}
-
-async function compressFile(file) {
-  const buf = new Uint8Array(await file.arrayBuffer());
-  const bmp = await createImageBitmap(file);
-  const w = bmp.width, h = bmp.height;
-  const canvas = document.createElement('canvas');
-  canvas.width = w; canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(bmp, 0, 0);
-  const rgba = ctx.getImageData(0, 0, w, h).data;
-  const y = new Float64Array(w * h), cb = new Float64Array(w * h), cr = new Float64Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
-    y[i] = 0.299 * r + 0.587 * g + 0.114 * b;
-    cb[i] = -0.168736 * r - 0.331264 * g + 0.5 * b + 128;
-    cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
-  }
-  const dct = (buf[0] === 0xFF && buf[1] === 0xD8) ? readJpegDct(buf) : null;
-  bar.style.display = 'block';
-  barFill.style.width = '0%';
-  const t0 = performance.now();
-  const bytes = await runWorker({
-    width: w, height: h,
-    y: y.buffer, cb: cb.buffer, cr: cr.buffer,
-    srcBlocks: dct ? dct.comps[0].blocks.buffer : null,
-    srcQz: dct ? dct.qtables[dct.comps[0].tq] : null,
-    tier: +document.getElementById('tier').value,
-    subsampling: document.getElementById('sub').value
-  });
-  bar.style.display = 'none';
-  const secs = ((performance.now() - t0) / 1000).toFixed(2);
-  const blob = new Blob([bytes], { type: 'image/jpeg' });
-  if (downloadUrl) URL.revokeObjectURL(downloadUrl);
-  downloadUrl = URL.createObjectURL(blob);
-  downloadName = file.name.replace(/\.[^.]+$/, '') + '_optimized.jpg';
-  document.getElementById('preview').src = downloadUrl;
-  const pct = (100 * (1 - bytes.length / file.size)).toFixed(1);
-  document.getElementById('stats').innerHTML =
-    `${file.name}（${w}×${h}）<br>原图 ${(file.size / 1024).toFixed(1)} KB → 压缩后 <b>${(bytes.length / 1024).toFixed(1)} KB</b>，减小 ${pct}%<br>本地耗时 ${secs} 秒，图片未离开你的浏览器`;
-  document.getElementById('result').style.display = 'block';
-}
-
-function runWorker(payload) {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker('worker.js');
-    worker.onmessage = e => {
-      if (e.data.type === 'progress') barFill.style.width = (e.data.p * 100) + '%';
-      else if (e.data.type === 'done') { worker.terminate(); resolve(new Uint8Array(e.data.bytes)); }
-      else { worker.terminate(); reject(new Error(e.data.message)); }
-    };
-    worker.onerror = e => { worker.terminate(); reject(e); };
-    const transfer = [payload.y, payload.cb, payload.cr];
-    if (payload.srcBlocks) transfer.push(payload.srcBlocks);
-    worker.postMessage(payload, transfer);
-  });
-}
-
-document.getElementById('download').onclick = () => {
-  const a = document.createElement('a');
-  a.href = downloadUrl;
-  a.download = downloadName;
-  a.click();
+'use strict';
+/* ---------- 多语言 ---------- */
+const I18N = {
+zh:{settings:'设置',headline:'照片变小，画质不变。',sub:'智能逐块量化 · 本地处理 · 不上传任何照片',drop:'拖入照片或文件夹',drop_hint:'或点击选择 · JPG / PNG / WebP / BMP / TIFF',add:'添加照片',clear:'清空',start:'开始优化',cancel:'取消',download:'下载',download_all:'全部下载',avg_size:'平均体积',psnr:'典型 PSNR',total_saved:'累计节省',tiers:['均衡','强力','极致'],modes:['智能','质量'],sec_compress:'压缩',mode:'压缩模式',mode_desc:'智能逐块量化，或传统质量模式',tier:'智能档位',tier_desc:'均衡画质优先，极致体积优先',quality:'质量模式滑杆',quality_desc:'仅质量模式生效，默认 85',perceptual:'感知量化',perceptual_desc:'质量模式下按人眼敏感度分配量化（网页版以画布编码近似）',sec_protect:'画质保护',skip_highly:'已高度压缩自动跳过',skip_highly_desc:'源图量化表已很粗时不再重复压缩',keep_larger:'压完变大保留原图',keep_larger_desc:'优化后不比原图小时放弃输出',protect444:'文字截图保护 4:4:4',protect444_desc:'关闭色度子采样，防文字色边（体积略增）',exif:'保留 EXIF / ICC',exif_desc:'拍摄信息随输出保留',sec_output:'输出',suffix:'文件名后缀',suffix_desc:'下载时追加，如 photo_optimized.jpg',auto_download:'完成后自动下载',auto_download_desc:'每张优化完成立即下载',sec_general:'通用',language:'界面语言',language_desc:'切换后立即生效',resize:'尺寸调整',resize_desc:'导出时按规则缩放（不放大）',resize_opts:['原始尺寸','小 (960×720)','中 (1600×1200)','大 (2592×1944)','最大宽度','最大高度','最长边','最短边'],warn_replace:'覆盖前提醒',warn_replace_desc:'全部下载前弹出确认',waiting:'等待',processing:'处理中',done:'完成',failed:'失败',skipped:'已跳过',kept:'保留原图',queue_empty:'队列已清空',added:'已添加 {n} 张，共 {m} 张',dup:'{n} 个重复文件已去重',unsupported:'跳过 {n} 个不支持的文件',first_drop:'先拖入照片再开始',optimizing:'优化中… {a}/{b}',all_done:'全部完成：{a} 张优化，{b} 张跳过，{c} 张失败',cancelled:'已取消',confirm_dl:'将下载 {n} 个文件，确定吗？'},
+zh_tw:{settings:'設定',headline:'照片變小，畫質不變。',sub:'智能逐塊量化 · 本地處理 · 不上傳任何照片',drop:'拖入照片或資料夾',drop_hint:'或點擊選擇 · JPG / PNG / WebP / BMP / TIFF',add:'添加照片',clear:'清空',start:'開始優化',cancel:'取消',download:'下載',download_all:'全部下載',avg_size:'平均體積',psnr:'典型 PSNR',total_saved:'累計節省',tiers:['均衡','強力','極致'],modes:['智能','品質'],sec_compress:'壓縮',mode:'壓縮模式',mode_desc:'智能逐塊量化，或傳統品質模式',tier:'智能檔位',tier_desc:'均衡畫質優先，極致體積優先',quality:'品質模式滑桿',quality_desc:'僅品質模式生效，預設 85',perceptual:'感知量化',perceptual_desc:'品質模式下按人眼敏感度分配量化（網頁版以畫布編碼近似）',sec_protect:'畫質保護',skip_highly:'已高度壓縮自動跳過',skip_highly_desc:'源圖量化表已很粗時不再重複壓縮',keep_larger:'壓完變大保留原圖',keep_larger_desc:'優化後不比原圖小時放棄輸出',protect444:'文字截圖保護 4:4:4',protect444_desc:'關閉色度子採樣，防文字色邊（體積略增）',exif:'保留 EXIF / ICC',exif_desc:'拍攝資訊隨輸出保留',sec_output:'輸出',suffix:'檔名後綴',suffix_desc:'下載時追加，如 photo_optimized.jpg',auto_download:'完成後自動下載',auto_download_desc:'每張優化完成立即下載',sec_general:'通用',language:'介面語言',language_desc:'切換後立即生效',resize:'尺寸調整',resize_desc:'匯出時按規則縮放（不放大）',resize_opts:['原始尺寸','小 (960×720)','中 (1600×1200)','大 (2592×1944)','最大寬度','最大高度','最長邊','最短邊'],warn_replace:'覆寫前提醒',warn_replace_desc:'全部下載前彈出確認',waiting:'等待',processing:'處理中',done:'完成',failed:'失敗',skipped:'已跳過',kept:'保留原圖',queue_empty:'佇列已清空',added:'已添加 {n} 張，共 {m} 張',dup:'{n} 個重複檔案已去重',unsupported:'跳過 {n} 個不支援的檔案',first_drop:'先拖入照片再開始',optimizing:'優化中… {a}/{b}',all_done:'全部完成：{a} 張優化，{b} 張跳過，{c} 張失敗',cancelled:'已取消',confirm_dl:'將下載 {n} 個檔案，確定嗎？'},
+en:{settings:'Settings',headline:'Smaller photos, same quality.',sub:'Adaptive per-block quantization · local only · nothing uploaded',drop:'Drop photos or folders here',drop_hint:'or click to choose · JPG / PNG / WebP / BMP / TIFF',add:'Add photos',clear:'Clear',start:'Optimize',cancel:'Cancel',download:'Download',download_all:'Download all',avg_size:'avg. size',psnr:'typical PSNR',total_saved:'TOTAL SAVED',tiers:['Balanced','Strong','Extreme'],modes:['Smart','Quality'],sec_compress:'COMPRESSION',mode:'Mode',mode_desc:'Adaptive per-block, or classic quality',tier:'Smart tier',tier_desc:'Balanced favors quality, Extreme favors size',quality:'Quality slider',quality_desc:'Quality mode only, default 85',perceptual:'Perceptual quantization',perceptual_desc:'Human-eye weighting in quality mode (canvas approximation on web)',sec_protect:'QUALITY PROTECTION',skip_highly:'Skip highly compressed',skip_highly_desc:'Do not re-compress already coarse sources',keep_larger:'Keep original if larger',keep_larger_desc:'Discard output that is not smaller',protect444:'Text protection 4:4:4',protect444_desc:'No chroma subsampling (slightly larger)',exif:'Keep EXIF / ICC',exif_desc:'Capture metadata is preserved',sec_output:'OUTPUT',suffix:'Filename suffix',suffix_desc:'Appended on download, e.g. photo_optimized.jpg',auto_download:'Auto-download when done',auto_download_desc:'Download each file as it finishes',sec_general:'GENERAL',language:'Language',language_desc:'Applies immediately',resize:'Resize',resize_desc:'Scale on export (never upscale)',resize_opts:['Original Size','Small (960×720)','Medium (1600×1200)','Large (2592×1944)','Max Width','Max Height','Max Long edge','Max Short edge'],warn_replace:'Warn before replacing',warn_replace_desc:'Confirm before downloading all',waiting:'Waiting',processing:'Processing',done:'Done',failed:'Failed',skipped:'Skipped',kept:'Original kept',queue_empty:'Queue cleared',added:'Added {n}, {m} total',dup:'{n} duplicates removed',unsupported:'Skipped {n} unsupported files',first_drop:'Drop photos first',optimizing:'Optimizing… {a}/{b}',all_done:'Done: {a} optimized, {b} skipped, {c} failed',cancelled:'Cancelled',confirm_dl:'Download {n} files?'},
+ja:{settings:'設定',headline:'写真は小さく、画質はそのまま。',sub:'適応ブロック量子化 · ローカル処理 · アップロードなし',drop:'写真やフォルダをドロップ',drop_hint:'またはクリックして選択 · JPG / PNG / WebP / BMP / TIFF',add:'写真を追加',clear:'クリア',start:'最適化',cancel:'キャンセル',download:'ダウンロード',download_all:'すべてダウンロード',avg_size:'平均サイズ',psnr:'代表 PSNR',total_saved:'累計削減',tiers:['バランス','強力','極致'],modes:['スマート','品質'],sec_compress:'圧縮',mode:'圧縮モード',mode_desc:'適応ブロック量子化、または従来の品質モード',tier:'スマート段階',tier_desc:'バランスは画質優先、極致はサイズ優先',quality:'品質スライダー',quality_desc:'品質モードのみ、デフォルト 85',perceptual:'知覚量子化',perceptual_desc:'品質モードで人眼感度に配分（Web版はキャンバス近似）',sec_protect:'画質保護',skip_highly:'高度圧縮済みをスキップ',skip_highly_desc:'量子化表が粗い元画像は再圧縮しない',keep_larger:'大きくなる場合は元画像を保持',keep_larger_desc:'小さくならない出力は破棄',protect444:'文字保護 4:4:4',protect444_desc:'色度サブサンプリングなし（少し大きい）',exif:'EXIF / ICC を保持',exif_desc:'撮影情報を保持',sec_output:'出力',suffix:'ファイル名サフィックス',suffix_desc:'ダウンロード時に追加、例 photo_optimized.jpg',auto_download:'完了時に自動ダウンロード',auto_download_desc:'各ファイル完了時にダウンロード',sec_general:'一般',language:'表示言語',language_desc:'すぐに反映されます',resize:'リサイズ',resize_desc:'書き出し時に縮小（拡大しない）',resize_opts:['元のサイズ','小 (960×720)','中 (1600×1200)','大 (2592×1944)','最大幅','最大高さ','長辺','短辺'],warn_replace:'上書き前に警告',warn_replace_desc:'すべてダウンロード前に確認',waiting:'待機中',processing:'処理中',done:'完了',failed:'失敗',skipped:'スキップ',kept:'元画像を保持',queue_empty:'キューをクリアしました',added:'{n} 枚追加、合計 {m} 枚',dup:'重複 {n} 件を除去',unsupported:'未対応 {n} 件をスキップ',first_drop:'先に写真をドロップしてください',optimizing:'最適化中… {a}/{b}',all_done:'完了：最適化 {a}、スキップ {b}、失敗 {c}',cancelled:'キャンセルしました',confirm_dl:'{n} ファイルをダウンロードしますか？'}
 };
+const LANGS = [['zh','简体中文'],['zh_tw','繁體中文'],['en','English'],['ja','日本語']];
+/* ---------- 设置 ---------- */
+const DEFAULTS = {mode:'smart',tier:0,quality:85,perceptual:true,skip_highly:true,
+  keep_if_larger:true,protect_444:false,preserve_exif:true,suffix:'_optimized',
+  auto_download:false,language:'zh',resize_mode:0,resize_value:1600,warn_replace:true};
+let cfg = Object.assign({}, DEFAULTS);
+try { Object.assign(cfg, JSON.parse(localStorage.getItem('dct-settings') || '{}')); } catch (e) {}
+let totalSaved = +(localStorage.getItem('dct-total-saved') || 0);
+function saveCfg(){ localStorage.setItem('dct-settings', JSON.stringify(cfg)); }
+function t(k){ return (I18N[cfg.language] || I18N.zh)[k] || I18N.zh[k] || k; }
+function tf(k, vars){ let s = t(k); for (const key in vars) s = s.replace('{'+key+'}', vars[key]); return s; }
+const $ = id => document.getElementById(id);
+function humanSize(n){ if (n==null) return '—'; const u=['B','KB','MB','GB'];
+  for (let i=0;i<4;i++){ if (n<1024||i===3) return (i===0? n.toFixed(0):n.toFixed(1))+' '+u[i]; n/=1024; } }
+
+/* ---------- 控件构建 ---------- */
+function buildSeg(el, labels, index, onPick){
+  el.innerHTML='';
+  labels.forEach((label,i)=>{
+    const b=document.createElement('button'); b.textContent=label;
+    b.className = i===index ? 'on' : '';
+    b.onclick=()=>{ [...el.children].forEach((c,j)=>c.classList.toggle('on',j===i)); onPick(i); };
+    el.appendChild(b);
+  });
+}
+function segSet(el,index){ [...el.children].forEach((c,j)=>c.classList.toggle('on',j===index)); }
+function segDisable(el,dis){ [...el.children].forEach(c=>c.disabled=dis); }
+function bindSwitch(id,key){
+  const el=$(id);
+  el.classList.toggle('on', !!cfg[key]);
+  el.onclick=()=>{ cfg[key]=!cfg[key]; el.classList.toggle('on',cfg[key]); saveCfg(); };
+}
+function applyLinkage(){
+  const smart = cfg.mode==='smart';
+  segDisable($('tier-seg'), !smart); segDisable($('set-tier-seg'), !smart);
+  $('row-tier').classList.toggle('disabled', !smart);
+  $('quality-slider').disabled = smart;
+  $('row-quality').classList.toggle('disabled', smart);
+  $('sw-perceptual').disabled = smart;
+  $('row-perceptual').classList.toggle('disabled', smart);
+}
+function applyI18n(){
+  document.querySelectorAll('[data-i18n]').forEach(el=>{ el.textContent=t(el.dataset.i18n); });
+  buildSeg($('tier-seg'), t('tiers'), cfg.tier, i=>{ cfg.tier=i; saveCfg(); segSet($('set-tier-seg'),i); });
+  buildSeg($('set-tier-seg'), t('tiers'), cfg.tier, i=>{ cfg.tier=i; saveCfg(); segSet($('tier-seg'),i); });
+  buildSeg($('mode-seg'), t('modes'), cfg.mode==='smart'?0:1,
+    i=>{ cfg.mode = i===0?'smart':'quality'; saveCfg(); applyLinkage(); });
+  buildSeg($('lang-seg'), LANGS.map(l=>l[1]), LANGS.findIndex(l=>l[0]===cfg.language),
+    i=>{ cfg.language=LANGS[i][0]; saveCfg(); applyI18n(); });
+  const sel=$('resize-sel'); sel.innerHTML='';
+  t('resize_opts').forEach((label,i)=>{ const o=document.createElement('option');
+    o.value=i; o.textContent=label; sel.appendChild(o); });
+  sel.value=cfg.resize_mode;
+  renderQueue(); applyLinkage(); updateStats();
+}
+function initSettings(){
+  bindSwitch('sw-perceptual','perceptual'); bindSwitch('sw-skip','skip_highly');
+  bindSwitch('sw-keep','keep_if_larger'); bindSwitch('sw-444','protect_444');
+  bindSwitch('sw-exif','preserve_exif'); bindSwitch('sw-autodl','auto_download');
+  bindSwitch('sw-warn','warn_replace');
+  const slider=$('quality-slider');
+  slider.value=cfg.quality; $('quality-val').textContent=cfg.quality;
+  slider.style.setProperty('--fill', cfg.quality+'%');
+  slider.oninput=()=>{ cfg.quality=+slider.value; $('quality-val').textContent=slider.value;
+    slider.style.setProperty('--fill', slider.value+'%'); saveCfg(); };
+  $('suffix-input').value=cfg.suffix;
+  $('suffix-input').oninput=e=>{ cfg.suffix=e.target.value; saveCfg(); };
+  $('resize-num').value=cfg.resize_value;
+  $('resize-num').oninput=e=>{ cfg.resize_value=+e.target.value||1600; saveCfg(); };
+  $('resize-sel').onchange=e=>{ cfg.resize_mode=+e.target.value; saveCfg(); };
+  $('open-settings').onclick=()=>{ $('page-main').classList.remove('active');
+    $('page-settings').classList.add('active'); };
+  $('back-btn').onclick=()=>{ $('page-settings').classList.remove('active');
+    $('page-main').classList.add('active'); };
+}
+
+/* ---------- 队列 ---------- */
+let queue=[]; // {file,status,detail,outBlob,outName,savedPct}
+let running=false, cancelled=false, currentWorker=null;
+const SUPPORTED=/\.(jpe?g|png|webp|bmp|tiff?)$/i;
+function renderQueue(){
+  const box=$('queue'); box.innerHTML='';
+  queue.forEach((item,i)=>{
+    const row=document.createElement('div'); row.className='qitem';
+    const img=document.createElement('img');
+    if (!item.thumbUrl) item.thumbUrl=URL.createObjectURL(item.file);
+    img.src=item.thumbUrl;
+    const meta=document.createElement('div'); meta.className='meta';
+    meta.innerHTML='<div class="name"></div><div class="detail"></div>';
+    meta.querySelector('.name').textContent=item.file.name;
+    meta.querySelector('.detail').textContent=item.detail || humanSize(item.file.size);
+    const st=document.createElement('span');
+    st.className='status'+(item.status==='done'?' done':item.status==='failed'?' fail':'');
+    st.textContent=t(item.status||'waiting');
+    row.append(img,meta,st);
+    if (item.outBlob){
+      const dl=document.createElement('button'); dl.className='dlbtn'; dl.textContent=t('download');
+      dl.onclick=()=>downloadBlob(item.outBlob,item.outName);
+      row.appendChild(dl);
+    }
+    if (!running){
+      const x=document.createElement('button'); x.className='xbtn'; x.textContent='✕';
+      x.onclick=()=>{ queue.splice(i,1); renderQueue(); updateStats(); };
+      row.appendChild(x);
+    }
+    box.appendChild(row);
+  });
+  $('download-all').style.display = queue.some(q=>q.outBlob) ? '' : 'none';
+}
+function addFiles(files){
+  const seen=new Set(queue.map(q=>q.file.name+'|'+q.file.size));
+  let added=0,dup=0,unsupported=0;
+  for (const f of files){
+    if (!SUPPORTED.test(f.name) && !f.type.startsWith('image/')){ unsupported++; continue; }
+    const key=f.name+'|'+f.size;
+    if (seen.has(key)){ dup++; continue; }
+    seen.add(key); queue.push({file:f,status:'waiting'}); added++;
+  }
+  const notes=[];
+  if (unsupported) notes.push(tf('unsupported',{n:unsupported}));
+  if (dup) notes.push(tf('dup',{n:dup}));
+  $('statusline').textContent = notes.join('；') || (added? tf('added',{n:added,m:queue.length}) : '');
+  renderQueue();
+}
+async function collectEntries(items){
+  const files=[];
+  async function walk(entry){
+    if (!entry) return;
+    if (entry.isFile) await new Promise(res=>entry.file(f=>{files.push(f);res();},res));
+    else if (entry.isDirectory){
+      const reader=entry.createReader();
+      let batch;
+      do { batch=await new Promise(res=>reader.readEntries(res,()=>res([])));
+        for (const e of batch) await walk(e); } while (batch.length);
+    }
+  }
+  for (const item of items){
+    const entry=item.webkitGetAsEntry && item.webkitGetAsEntry();
+    if (entry) await walk(entry);
+    else { const f=item.getAsFile && item.getAsFile(); if (f) files.push(f); }
+  }
+  return files;
+}
+function downloadBlob(blob,name){
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob); a.download=name; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+}
+function updateStats(){
+  $('stat-saved').textContent=humanSize(totalSaved);
+  const done=queue.filter(q=>q.savedPct!=null);
+  if (done.length){
+    const avg=done.reduce((s,q)=>s+q.savedPct,0)/done.length;
+    $('stat-reduction').textContent=(avg>=0?'-':'+')+Math.abs(avg).toFixed(0)+'%';
+  }
+}
+
+/* ---------- 压缩 ---------- */
+function resizeDims(w,h){
+  const mode=cfg.resize_mode, val=cfg.resize_value||1600;
+  const box={1:[960,720],2:[1600,1200],3:[2592,1944]}[mode];
+  let scale=1;
+  if (box) scale=Math.min(box[0]/w,box[1]/h,1);
+  else if (mode===4) scale=Math.min(val/w,1);
+  else if (mode===5) scale=Math.min(val/h,1);
+  else if (mode===6) scale=Math.min(val/Math.max(w,h),1);
+  else if (mode===7) scale=Math.min(val/Math.min(w,h),1);
+  return [Math.max(1,Math.round(w*scale)), Math.max(1,Math.round(h*scale)), scale];
+}
+function extractExif(buf){
+  if (buf[0]!==0xFF||buf[1]!==0xD8) return null;
+  let p=2;
+  while (p+4<=buf.length){
+    if (buf[p]!==0xFF) break;
+    const m=buf[p+1];
+    if (m===0xDA||m===0xD9) break;
+    const ln=(buf[p+2]<<8)|buf[p+3];
+    if (m===0xE1 && buf[p+4]===0x45&&buf[p+5]===0x78&&buf[p+6]===0x69&&buf[p+7]===0x66)
+      return buf.slice(p,p+2+ln);
+    p+=2+ln;
+  }
+  return null;
+}
+function injectExif(bytes,exif){
+  if (!exif||bytes[0]!==0xFF||bytes[1]!==0xD8) return bytes;
+  const out=new Uint8Array(bytes.length+exif.length);
+  out.set(bytes.subarray(0,2),0); out.set(exif,2); out.set(bytes.subarray(2),2+exif.length);
+  return out;
+}
+function highlyCompressed(buf){
+  // 简化判定：亮度量化表均值过大（源表很粗）视为已高度压缩
+  if (typeof readJpegDct!=='function') return false;
+  const dct=readJpegDct(buf);
+  if (!dct||!dct.comps||!dct.comps[0]) return false;
+  const q=dct.qtables[dct.comps[0].tq];
+  if (!q) return false;
+  const mean=q.reduce((s,v)=>s+v,0)/q.length;
+  return mean>20;
+}
+function runWorker(payload,onProgress){
+  return new Promise((resolve,reject)=>{
+    const worker=new Worker('worker.js');
+    currentWorker=worker;
+    worker.onmessage=e=>{
+      if (e.data.type==='progress') onProgress(e.data.p);
+      else if (e.data.type==='done'){ worker.terminate(); currentWorker=null;
+        resolve(new Uint8Array(e.data.bytes)); }
+      else { worker.terminate(); currentWorker=null;
+        reject(new Error(e.data.message)); }
+    };
+    worker.onerror=e=>{ worker.terminate(); currentWorker=null; reject(e); };
+    const transfer=[payload.y,payload.cb,payload.cr];
+    if (payload.srcBlocks) transfer.push(payload.srcBlocks);
+    worker.postMessage(payload,transfer);
+  });
+}
+async function compressOne(item,onProgress){
+  const file=item.file;
+  const buf=new Uint8Array(await file.arrayBuffer());
+  const isJpeg=buf[0]===0xFF&&buf[1]===0xD8;
+  if (cfg.skip_highly && isJpeg && highlyCompressed(buf))
+    return {skipped:true};
+  const bmp=await createImageBitmap(file);
+  const [w,h,scale]=resizeDims(bmp.width,bmp.height);
+  const canvas=document.createElement('canvas'); canvas.width=w; canvas.height=h;
+  const ctx=canvas.getContext('2d',{willReadFrequently:true});
+  ctx.fillStyle='#fff'; ctx.fillRect(0,0,w,h);
+  ctx.drawImage(bmp,0,0,w,h);
+  let bytes;
+  if (cfg.mode==='quality'){
+    const blob=await new Promise(res=>canvas.toBlob(res,'image/jpeg',cfg.quality/100));
+    bytes=new Uint8Array(await blob.arrayBuffer());
+    onProgress(1);
+  } else {
+    const rgba=ctx.getImageData(0,0,w,h).data;
+    const y=new Float64Array(w*h),cb=new Float64Array(w*h),cr=new Float64Array(w*h);
+    for (let i=0;i<w*h;i++){
+      const r=rgba[i*4],g=rgba[i*4+1],b=rgba[i*4+2];
+      y[i]=0.299*r+0.587*g+0.114*b;
+      cb[i]=-0.168736*r-0.331264*g+0.5*b+128;
+      cr[i]=0.5*r-0.418688*g-0.081312*b+128;
+    }
+    // 未缩放时才可用源 DCT 系数
+    const dct=(isJpeg&&scale===1&&typeof readJpegDct==='function')?readJpegDct(buf):null;
+    bytes=await runWorker({
+      width:w,height:h,y:y.buffer,cb:cb.buffer,cr:cr.buffer,
+      srcBlocks:dct?dct.comps[0].blocks.buffer:null,
+      srcQz:dct?dct.qtables[dct.comps[0].tq]:null,
+      tier:cfg.tier,subsampling:cfg.protect_444?'4:4:4':'4:2:0'
+    },onProgress);
+  }
+  if (cfg.preserve_exif && isJpeg) bytes=injectExif(bytes,extractExif(buf));
+  if (cfg.keep_if_larger && bytes.length>=file.size && scale===1)
+    return {kept:true,bytes:buf};
+  return {bytes};
+}
+async function startAll(){
+  if (!queue.length){ $('statusline').textContent=t('first_drop'); return; }
+  if (running) return;
+  running=true; cancelled=false;
+  $('start-btn').style.display='none'; $('cancel-btn').style.display='';
+  $('clear-btn').disabled=true; $('add-btn').disabled=true;
+  const bar=$('bar'); bar.style.display='block';
+  let done=0,skipped=0,failed=0;
+  for (let i=0;i<queue.length;i++){
+    if (cancelled) break;
+    const item=queue[i];
+    item.status='processing'; renderQueue();
+    $('statusline').textContent=tf('optimizing',{a:i+1,b:queue.length});
+    try {
+      const r=await compressOne(item,p=>{
+        bar.firstElementChild.style.width=((i+p)/queue.length*100)+'%';
+      });
+      if (cancelled) break;
+      if (r.skipped){ item.status='skipped'; skipped++; }
+      else {
+        item.outBlob=new Blob([r.bytes],{type:'image/jpeg'});
+        item.outName=item.file.name.replace(/\.[^.]+$/,'')+cfg.suffix+'.jpg';
+        item.savedPct=100*(1-r.bytes.length/item.file.size);
+        item.detail=humanSize(item.file.size)+' → '+humanSize(r.bytes.length)+
+          '（'+(item.savedPct>=0?'-':'+')+Math.abs(item.savedPct).toFixed(1)+'%）';
+        item.status=r.kept?'kept':'done';
+        if (!r.kept && r.bytes.length<item.file.size){
+          totalSaved+=item.file.size-r.bytes.length;
+          localStorage.setItem('dct-total-saved',String(totalSaved));
+        }
+        done++;
+        if (cfg.auto_download) downloadBlob(item.outBlob,item.outName);
+      }
+    } catch (err){
+      if (cancelled) break;
+      item.status='failed'; item.detail=String(err&&err.message||err); failed++;
+    }
+    bar.firstElementChild.style.width=((i+1)/queue.length*100)+'%';
+    renderQueue(); updateStats();
+  }
+  running=false;
+  $('start-btn').style.display=''; $('cancel-btn').style.display='none';
+  $('clear-btn').disabled=false; $('add-btn').disabled=false;
+  bar.style.display='none'; bar.firstElementChild.style.width='0';
+  $('statusline').textContent=cancelled? t('cancelled')
+    : tf('all_done',{a:done,b:skipped,c:failed});
+  renderQueue(); updateStats();
+}
+
+/* ---------- 事件 ---------- */
+const drop=$('drop'), fileInput=$('file');
+drop.onclick=()=>fileInput.click();
+$('add-btn').onclick=()=>fileInput.click();
+fileInput.onchange=()=>{ addFiles([...fileInput.files]); fileInput.value=''; };
+drop.ondragover=e=>{ e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave=()=>drop.classList.remove('over');
+drop.ondrop=async e=>{ e.preventDefault(); drop.classList.remove('over');
+  const items=[...(e.dataTransfer.items||[])];
+  if (items.length && items[0].webkitGetAsEntry) addFiles(await collectEntries(items));
+  else addFiles([...e.dataTransfer.files]); };
+document.addEventListener('dragover',e=>e.preventDefault());
+document.addEventListener('drop',e=>e.preventDefault());
+$('clear-btn').onclick=()=>{ if (running) return; queue=[];
+  $('statusline').textContent=t('queue_empty'); renderQueue(); updateStats(); };
+$('start-btn').onclick=startAll;
+$('cancel-btn').onclick=()=>{ cancelled=true;
+  if (currentWorker){ currentWorker.terminate(); currentWorker=null; } };
+$('download-all').onclick=()=>{
+  const outs=queue.filter(q=>q.outBlob);
+  if (cfg.warn_replace && !confirm(tf('confirm_dl',{n:outs.length}))) return;
+  outs.forEach((q,i)=>setTimeout(()=>downloadBlob(q.outBlob,q.outName),i*350));
+};
+initSettings();
+applyI18n();
 </script>
 </body>
 </html>
