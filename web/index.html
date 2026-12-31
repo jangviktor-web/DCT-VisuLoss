@@ -381,14 +381,16 @@ function injectExif(bytes,exif){
   return out;
 }
 function highlyCompressed(buf){
-  // 简化判定：亮度量化表均值过大（源表很粗）视为已高度压缩
+  // 与桌面版一致：每分量最小非零量化系数 minIQ，Y>6 或 Cb/Cr 都>10 判已高度压缩
   if (typeof readJpegDct!=='function') return false;
   const dct=readJpegDct(buf);
-  if (!dct||!dct.comps||!dct.comps[0]) return false;
-  const q=dct.qtables[dct.comps[0].tq];
-  if (!q) return false;
-  const mean=q.reduce((s,v)=>s+v,0)/q.length;
-  return mean>20;
+  if (!dct||!dct.comps||dct.comps.length!==3) return false;
+  const minIq=dct.comps.map(c=>{
+    let m=0; const b=c.blocks;
+    for(let i=0;i<b.length;i++){const v=Math.abs(b[i]); if(v&&(m===0||v<m))m=v; if(m===1)break;}
+    return m;
+  });
+  return minIq[0]>6 || (minIq[1]>10 && minIq[2]>10);
 }
 function runWorker(payload,onProgress){
   return new Promise((resolve,reject)=>{
