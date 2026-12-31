@@ -137,19 +137,19 @@ def idct(coef: np.ndarray) -> np.ndarray:
 # =====================================================================
 
 def block_psnr_array(orig: np.ndarray, recon: np.ndarray) -> np.ndarray:
-    """ 每 8x8 块的像素域 PSNR；SSE==0 的块记 1000。"""
+    """ 每 8x8 块的像素域 PSNR；SSE==0 的块记 1000。（向量化，公式不变）"""
     h, w = orig.shape
-    out = []
-    for by in range(0, h, 8):
-        for bx in range(0, w, 8):
-            d = orig[by:by + 8, bx:bx + 8].astype(np.float64) - recon[by:by + 8, bx:bx + 8].astype(np.float64)
-            sse = float((d * d).sum())
-            if sse == 0.0:
-                out.append(1000.0)
-            else:
-                mse = sse / 64.0
-                out.append(20.0 * math.log10(256.0 / math.sqrt(mse)))
-    return np.asarray(out)
+    d = orig.astype(np.float64) - recon.astype(np.float64)
+    # 边缘块补零到 8 的倍数：补零不改变 SSE，与原逐块切片语义一致
+    ph, pw = (-h) % 8, (-w) % 8
+    if ph or pw:
+        d = np.pad(d, ((0, ph), (0, pw)))
+    blocks = d.reshape(d.shape[0] // 8, 8, d.shape[1] // 8, 8)
+    sse = (blocks * blocks).sum(axis=(1, 3)).ravel()
+    out = np.full(sse.shape, 1000.0)
+    nz = sse != 0.0
+    out[nz] = 20.0 * np.log10(256.0 / np.sqrt(sse[nz] / 64.0))
+    return out
 
 
 def metric_A(block_psnr: np.ndarray) -> float:
@@ -165,49 +165,54 @@ def metric_A(block_psnr: np.ndarray) -> float:
 
 
 def metric_B(coef_plane: np.ndarray, gate: float) -> float:
-    """ base − 边界跳变占比（base = 1.5 − 0.4·gate）
+    """ base − 边界跳变占比（base = 1.5 − 0.4·gate）（向量化，公式不变）
 
-    归一化分母（）：N = ((h−1)//8)·w + ((w−1)//8)·h
-      —— 水平边界线 (h−1)//8 条 × 每条 w 个像素
-         + 垂直边界线 (w−1)//8 条 × 每条 h 个像素
+    归一化分母：N = ((h−1)//8)·w + ((w−1)//8)·h
     """
     h, w = coef_plane.shape
     base = 1.5
     if gate > 0.0:
         base = (1.0 - gate) * 0.4 + 1.1
-    c = coef_plane.astype(np.int32)
+    c = coef_plane.astype(np.int64)
     cnt = 0
-    # 水平边界线：y = 8,16,...  (比较 c[y][x] 与 c[y-1][x])
-    for y in range(8, h, 8):
-        for x in range(1, w):
-            jump = abs(int(c[y, x]) - int(c[y - 1, x]))
-            loc = abs(int(c[y, x]) - int(c[y, x - 1])) + abs(int(c[y - 1, x]) - int(c[y - 1, x - 1]))
-            if jump > base * loc:
-                cnt += 1
-    # 垂直边界线：x = 8,16,...
-    for x in range(8, w, 8):
-        for y in range(1, h):
-            jump = abs(int(c[y, x]) - int(c[y, x - 1]))
-            loc = abs(int(c[y, x]) - int(c[y - 1, x])) + abs(int(c[y, x - 1]) - int(c[y - 1, x - 1]))
-            if jump > base * loc:
-                cnt += 1
+    ys = np.arange(8, h, 8)
+    if ys.size and w > 1:
+        jump = np.abs(c[ys][:, 1:] - c[ys - 1][:, 1:])
+        loc = (np.abs(c[ys][:, 1:] - c[ys][:, :-1])
+               + np.abs(c[ys - 1][:, 1:] - c[ys - 1][:, :-1]))
+        cnt += int((jump > base * loc).sum())
+    xs = np.arange(8, w, 8)
+    if xs.size and h > 1:
+        jump = np.abs(c[1:][:, xs] - c[1:][:, xs - 1])
+        loc = (np.abs(c[1:][:, xs] - c[:-1][:, xs])
+               + np.abs(c[1:][:, xs - 1] - c[:-1][:, xs - 1]))
+        cnt += int((jump > base * loc).sum())
     n = ((h - 1) // 8) * w + ((w - 1) // 8) * h
     return base - (cnt / n if n else 0.0)
 
 
+def _block_means_4(plane: np.ndarray) -> np.ndarray:
+    """全部 4x4 块均值（含边缘不满块，按实际像素数，与原切片语义一致）。"""
+    h, w = plane.shape
+    integ = np.zeros((h + 1, w + 1), dtype=np.float64)
+    integ[1:, 1:] = np.cumsum(np.cumsum(plane.astype(np.float64), 0), 1)
+    ys = np.arange(0, h, 4)
+    xs = np.arange(0, w, 4)
+    y1 = np.minimum(ys + 4, h)
+    x1 = np.minimum(xs + 4, w)
+    sums = (integ[np.ix_(y1, x1)] - integ[np.ix_(ys, x1)]
+            - integ[np.ix_(y1, xs)] + integ[np.ix_(ys, xs)])
+    counts = (y1 - ys)[:, None] * (x1 - xs)[None, :]
+    return sums / counts
+
+
 def metric_C(orig: np.ndarray, recon: np.ndarray) -> float:
-    """ 4x4 块「重建均值/原图均值」落在 (0.6, 1.4) 的占比。"""
-    h, w = orig.shape
-    cnt = tot = 0
-    for by in range(0, h, 4):
-        for bx in range(0, w, 4):
-            o = float(orig[by:by + 4, bx:bx + 4].mean())
-            r = float(recon[by:by + 4, bx:bx + 4].mean())
-            ratio = (r + EPS_RATIO) / (o + EPS_RATIO)
-            if 0.6 < ratio < 1.4:
-                cnt += 1
-            tot += 1
-    return cnt / tot if tot else 0.0
+    """ 4x4 块「重建均值/原图均值」落在 (0.6, 1.4) 的占比。（向量化，公式不变）"""
+    if orig.size == 0:
+        return 0.0
+    ratio = ((_block_means_4(recon) + EPS_RATIO)
+             / (_block_means_4(orig) + EPS_RATIO))
+    return float(((ratio > 0.6) & (ratio < 1.4)).mean())
 
 
 def my_jq_eval(orig, recon, coef_plane, gate) -> tuple[float, float, float, float]:
