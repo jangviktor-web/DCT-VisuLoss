@@ -51,6 +51,44 @@ function calcQuantMat(aqf, alpha, srcTable, stdTable) {
   return out;
 }
 
+// 只读 DQT/SOF：渐进式等 readJpegDct 不支持的源图也能拿到源量化表（zigzag 序）
+function readJpegQtables(bytes) {
+  if (bytes[0] !== 0xFF || bytes[1] !== 0xD8) return null;
+  let p = 2;
+  const qtables = {};
+  let tq = null;
+  while (p + 3 < bytes.length) {
+    if (bytes[p] !== 0xFF) { p++; continue; }
+    const m = bytes[p + 1]; p += 2;
+    if (m === 0xD8 || m === 0xD9 || m === 0x01 || (m >= 0xD0 && m <= 0xD7)) continue;
+    if (m === 0xDA) break;
+    const ln = (bytes[p] << 8) | bytes[p + 1];
+    const seg = bytes.subarray(p + 2, p + ln); p += ln;
+    if (m === 0xDB) {
+      let i = 0;
+      while (i < seg.length) {
+        const pq = seg[i] >> 4, id = seg[i] & 15; i++;
+        const tbl = new Array(64);
+        for (let k = 0; k < 64; k++) {
+          tbl[k] = pq === 0 ? seg[i] : (seg[i] << 8) | seg[i + 1];
+          i += pq === 0 ? 1 : 2;
+        }
+        qtables[id] = tbl;
+      }
+    } else if (m === 0xC0 || m === 0xC1 || m === 0xC2) {
+      if (seg[5] === 3) tq = [seg[8], seg[11], seg[14]];
+    }
+  }
+  if (!tq || !qtables[tq[0]]) return null;
+  return { luma: qtables[tq[0]], chroma: qtables[tq[1]] || null };
+}
+
+function zigzagToNatural(tblZz) {
+  const out = new Array(64);
+  for (let k = 0; k < 64; k++) out[ZIGZAG[k]] = tblZz[k];
+  return out;
+}
+
 // ---------- JPEG 源系数解码（baseline，无 restart；其余返回 null 走像素路径） ----------
 function readJpegDct(bytes) {
   if (bytes[0] !== 0xFF || bytes[1] !== 0xD8) return null;
@@ -196,7 +234,7 @@ function evalRegion(orig, ow, oh, blocks, qNew, coefPlane, origMeans) {
   const tmp = new Float64Array(64), mid = new Float64Array(64);
   for (let by = 0; by < ny; by++) for (let bx = 0; bx < nx; bx++) {
     const base = (by * nx + bx) * 64;
-    for (let i = 0; i < 64; i++) tmp[i] = Math.round(blocks[base + i] / qNew[i]) * qNew[i];
+    for (let i = 0; i < 64; i++) tmp[i] = roundEven(blocks[base + i] / qNew[i]) * qNew[i];
     for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) {
       let s = 0;
       for (let k = 0; k < 8; k++) s += M8[k][i] * tmp[k * 8 + j];
@@ -205,7 +243,7 @@ function evalRegion(orig, ow, oh, blocks, qNew, coefPlane, origMeans) {
     for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) {
       let s = 0;
       for (let k = 0; k < 8; k++) s += mid[i * 8 + k] * M8[k][j];
-      let v = Math.round(s + 128);
+      let v = roundEven(s + 128);
       recon[(by * 8 + i) * ow + bx * 8 + j] = v < 0 ? 0 : v > 255 ? 255 : v;
     }
   }
@@ -376,6 +414,14 @@ function makeCodes(counts, symbols) {
   return { code, size };
 }
 
+// 与 Python np.round 一致：四舍六入五取偶（Math.round 是 .5 向上，会对不上桌面版）
+function roundEven(x) {
+  const f = Math.floor(x), d = x - f;
+  if (d < 0.5) return f;
+  if (d > 0.5) return f + 1;
+  return f % 2 === 0 ? f : f + 1;
+}
+
 function category(v, cap) {
   let a = Math.abs(v), c = 0;
   while (a) { c++; a >>= 1; }
@@ -495,10 +541,11 @@ function compressSmart(opts) {
   const quality = opts.tier || 0;
   const subsampling = opts.subsampling || '4:2:0';
   const srcBlocks = opts.srcBlocks || null; // Int32Array N*64 zigzag 行
-  // 与桌面版一致：量化表混合的源表固定用标准表（源文件表只用于系数反量化）
-  const qSrc = STD_LUMA;
-  const qChroma = STD_CHROMA;
-  const srcQz = opts.srcQz || null; // 源文件 DQT（zigzag 序）
+  const srcQz = opts.srcQz || null;       // 源文件 DQT（zigzag 序，亮度）
+  const srcQzC = opts.srcQzChroma || null; // 源文件 DQT（zigzag 序，色度）
+  // 量化表混合的源表用源图 DQT（与桌面版一致）；无 DQT 时退回标准表
+  const qSrc = srcQz ? zigzagToNatural(srcQz) : STD_LUMA;
+  const qChroma = srcQzC ? zigzagToNatural(srcQzC) : STD_CHROMA;
   const w8 = Math.ceil(w / 8) * 8, h8 = Math.ceil(h / 8) * 8;
   const yp = new Float64Array(w8 * h8).fill(128);
   for (let j = 0; j < h; j++) yp.set(y.subarray(j * w, j * w + w), j * w8);
@@ -508,6 +555,7 @@ function compressSmart(opts) {
   const minAqf = MINAQF_TBL[quality], maxAqf = NEW_AQF[quality] + 30, startAqf = NEW_AQF[quality];
   let aqfMap = new Float64Array(ntY * ntX).fill(-1);
   const nbX = w8 / 8, nbY = h8 / 8;
+  const srcBw = opts.srcBw || nbX, srcBh = opts.srcBh || nbY; // 源 JPEG 块网格（MCU 对齐）
 
   for (let ty = 0; ty < ntY; ty++) for (let tx = 0; tx < ntX; tx++) {
     const y0 = ty * TS, x0 = tx * TS;
@@ -520,7 +568,7 @@ function compressSmart(opts) {
       const bh = th / 8, bw = tw / 8;
       blocks = new Float64Array(bh * bw * 64);
       for (let dy = 0; dy < bh; dy++) for (let dx = 0; dx < bw; dx++) {
-        const srcIdx = ((y0 / 8 + dy) * nbX + (x0 / 8 + dx)) * 64;
+        const srcIdx = ((y0 / 8 + dy) * srcBw + (x0 / 8 + dx)) * 64;
         // 源系数反量化（与 Python 版一致：zigzag 行按 8x8 布局乘自然序表）
         for (let k = 0; k < 64; k++) {
           blocks[(dy * bw + dx) * 64 + ZIGZAG[k]] = srcBlocks[srcIdx + k] * (srcQz ? srcQz[k] : qSrc[ZIGZAG[k]]);
@@ -534,7 +582,7 @@ function compressSmart(opts) {
     const bh = th / 8, bw = tw / 8;
     for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++)
       for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++)
-        coefPlane[(by * 8 + i) * tw + bx * 8 + j] = Math.round(blocks[(by * bw + bx) * 64 + i * 8 + j]);
+        coefPlane[(by * 8 + i) * tw + bx * 8 + j] = roundEven(blocks[(by * bw + bx) * 64 + i * 8 + j]);
     const origMeans = new Float64Array((tw / 4) * (th / 4));
     for (let by = 0; by < th / 4; by++) for (let bx = 0; bx < tw / 4; bx++) {
       let s = 0;
@@ -569,10 +617,12 @@ function compressSmart(opts) {
 
   // 亮度逐 tile 量化缩放进 qFinal
   let yCoef;
-  if (srcBlocks && srcBlocks.length >= nbX * nbY * 64) {
+  if (srcBlocks && srcBlocks.length >= srcBw * srcBh * 64) {
     yCoef = new Float64Array(nbX * nbY * 64);
-    for (let n = 0; n < nbX * nbY; n++)
-      for (let k = 0; k < 64; k++) yCoef[n * 64 + ZIGZAG[k]] = srcBlocks[n * 64 + k] * (srcQz ? srcQz[k] : qSrc[ZIGZAG[k]]);
+    for (let by = 0; by < nbY; by++) for (let bx = 0; bx < nbX; bx++) {
+      const si = (by * srcBw + bx) * 64, di = (by * nbX + bx) * 64;
+      for (let k = 0; k < 64; k++) yCoef[di + ZIGZAG[k]] = srcBlocks[si + k] * (srcQz ? srcQz[k] : qSrc[ZIGZAG[k]]);
+    }
   } else {
     const yPad = new Float64Array(w8 * h8);
     for (let j = 0; j < h8; j++) {
@@ -591,7 +641,7 @@ function compressSmart(opts) {
     for (let by = by0; by < by1; by++) for (let bx = bx0; bx < bx1; bx++) {
       const base = (by * nbX + bx) * 64;
       for (let i = 0; i < 64; i++) {
-        yQ[base + i] = Math.round(Math.round(yCoef[base + i] / qTile[i]) * qTile[i] / qFinal[i]);
+        yQ[base + i] = roundEven(roundEven(yCoef[base + i] / qTile[i]) * qTile[i] / qFinal[i]);
       }
     }
   }
@@ -624,7 +674,7 @@ function compressSmart(opts) {
     const out = new Int32Array(coef.length);
     for (let n = 0; n < coef.length / 64; n++)
       for (let k = 0; k < 64; k++)
-        out[n * 64 + k] = Math.round(coef[n * 64 + ZIGZAG[k]] / qChromaNew[ZIGZAG[k]]);
+        out[n * 64 + k] = roundEven(coef[n * 64 + ZIGZAG[k]] / qChromaNew[ZIGZAG[k]]);
     return out;
   }
 
@@ -634,5 +684,5 @@ function compressSmart(opts) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { compressSmart, readJpegDct, ZIGZAG, STD_LUMA, STD_CHROMA };
+  module.exports = { compressSmart, readJpegDct, readJpegQtables, ZIGZAG, STD_LUMA, STD_CHROMA };
 }
