@@ -446,10 +446,13 @@ async function compressOne(item,onProgress){
     }
     // 未缩放时才可用源 DCT 系数
     const dct=(isJpeg&&scale===1&&typeof readJpegDct==='function')?readJpegDct(buf):null;
+    const qtab=(isJpeg&&!dct&&typeof readJpegQtables==='function')?readJpegQtables(buf):null;
     const payload={
       width:w,height:h,y:y.buffer,cb:cb.buffer,cr:cr.buffer,
       srcBlocks:dct?dct.comps[0].blocks.buffer:null,
-      srcQz:dct?dct.qtables[dct.comps[0].tq]:null,
+      srcQz:dct?dct.qtables[dct.comps[0].tq]:(qtab?qtab.luma:null),
+      srcQzChroma:dct?dct.qtables[dct.comps[1].tq]:(qtab?qtab.chroma:null),
+      srcBw:dct?dct.comps[0].bw:null,srcBh:dct?dct.comps[0].bh:null,
       tier:cfg.tier,subsampling:cfg.protect_444?'4:4:4':'4:2:0'
     };
     try {
@@ -457,7 +460,7 @@ async function compressOne(item,onProgress){
     } catch (workerErr) {
       // Worker 被宿主 CSP 拦截时回退主线程（单文件部署常见）
       const r=compressSmart({width:w,height:h,y,cb,cr,
-        srcBlocks:dct?dct.comps[0].blocks:null,srcQz:payload.srcQz,
+        srcBlocks:dct?dct.comps[0].blocks:null,srcQz:payload.srcQz,srcQzChroma:payload.srcQzChroma,srcBw:payload.srcBw,srcBh:payload.srcBh,
         tier:cfg.tier,subsampling:payload.subsampling,onProgress});
       bytes=r.bytes;
     }
