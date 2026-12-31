@@ -11,8 +11,10 @@ import shutil
 import sys
 import tempfile
 
-from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal, QUrl, QSize
-from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QImageReader, QPixmap
+from PySide6.QtCore import (QEasingCurve, QPropertyAnimation, Qt, QSettings,
+                            QThread, QTimer, Signal, QUrl, QSize)
+from PySide6.QtGui import (QColor, QDesktopServices, QDragEnterEvent, QDropEvent,
+                           QImageReader, QPainter, QPixmap)
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
@@ -50,10 +52,15 @@ QListWidget#queue::item { background: #fff; border: 1px solid #e6eaf0;
 QListWidget#queue::item:selected { border: 1px solid #5b8def; background: #f4f8ff; }
 QProgressBar { border: none; background: #e8ecf1; border-radius: 4px; height: 7px; }
 QProgressBar::chunk { background: #111; border-radius: 4px; }
-QSlider::groove:horizontal { height: 4px; background: #dfe4eb; border-radius: 2px; }
-QSlider::handle:horizontal { width: 18px; height: 18px; margin: -7px 0;
-                             background: #111; border-radius: 9px; }
+QSlider::groove:horizontal { height: 5px; background: #e3e6ea; border-radius: 3px; }
+QSlider::sub-page:horizontal { background: #111; border-radius: 3px; }
+QSlider::handle:horizontal { width: 14px; height: 14px; margin: -6px 0;
+                             background: #111; border: 3px solid #fff;
+                             border-radius: 10px; }
+QSlider:disabled::sub-page:horizontal { background: #c9ced6; }
 QSlider:disabled::handle { background: #bbb; }
+QLabel#valuePill { background: #f0f0f2; color: #111; font-weight: 700;
+                   border-radius: 999px; padding: 4px 12px; font-size: 14px; }
 QLineEdit { background: #f2f4f7; border: 1px solid #e2e6ec; border-radius: 8px;
             padding: 7px 12px; font-size: 14px; }
 QScrollArea { border: none; background: transparent; }
@@ -82,7 +89,7 @@ class Segmented(QWidget):
         lay.setContentsMargins(3, 3, 3, 3)
         lay.setSpacing(2)
         self.setStyleSheet(
-            "Segmented{background:#eef1f5;border-radius:999px;}"
+            "Segmented{background:#f0f0f2;border-radius:999px;}"
             "QPushButton{border:none;background:transparent;color:#555;"
             "padding:7px 22px;border-radius:999px;font-size:14px;}"
             "QPushButton[on='true']{background:#111;color:#fff;font-weight:600;}"
@@ -120,16 +127,55 @@ class Segmented(QWidget):
 
 
 class Toggle(QCheckBox):
-    """开关样式复选框。"""
+    """极简黑白开关：52x30 轨道 + 白色滑块，带滑动动画。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet(
-            "QCheckBox::indicator{width:46px;height:26px;border-radius:13px;"
-            "background:#d8dde5;}"
-            "QCheckBox::indicator:checked{background:#111;}"
-            "QCheckBox::indicator:disabled{background:#eceef1;}")
+        self.setFixedSize(52, 30)
+        self._pos = 1.0 if self.isChecked() else 0.0
+        self._anim = QPropertyAnimation(self, b"thumbPos", self)
+        self._anim.setDuration(160)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.toggled.connect(self._animate)
+
+    def _animate(self, checked):
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(1.0 if checked else 0.0)
+        self._anim.start()
+
+    def _get_pos(self):
+        return self._pos
+
+    def _set_pos(self, v):
+        self._pos = v
+        self.update()
+
+    from PySide6.QtCore import Property
+    thumbPos = Property(float, _get_pos, _set_pos)
+
+    def setChecked(self, checked):
+        super().setChecked(checked)
+        self._pos = 1.0 if checked else 0.0
+        self.update()
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        track = QColor("#111") if self.isChecked() else QColor("#d9dce1")
+        if not self.isEnabled():
+            track = QColor("#eceef1")
+        p.setPen(Qt.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(0, 0, 52, 30, 15, 15)
+        x = 3 + self._pos * 22
+        p.setBrush(QColor("#fff"))
+        p.drawEllipse(int(x), 3, 24, 24)
+        p.end()
 
 
 class Settings:
@@ -508,6 +554,9 @@ class MainWindow(QMainWindow):
         qb = QHBoxLayout(quality_box)
         qb.setContentsMargins(0, 0, 0, 0)
         self.quality_value = QLabel("85")
+        self.quality_value.setObjectName("valuePill")
+        self.quality_value.setAlignment(Qt.AlignCenter)
+        self.quality_value.setMinimumWidth(52)
         self.quality_slider = QSlider(Qt.Horizontal)
         self.quality_slider.setRange(1, 100)
         self.quality_slider.setFixedWidth(210)
