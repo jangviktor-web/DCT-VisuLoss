@@ -412,7 +412,7 @@ class DCTCompressor:
 class DCTCompressorApp:
     """DCT感知压缩器图形界面"""
 
-    VERSION = "2.0.1"
+    VERSION = "0.0.2"
 
     def __init__(self):
         self.root = tk.Tk()
