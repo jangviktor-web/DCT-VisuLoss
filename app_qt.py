@@ -349,6 +349,7 @@ def _compress_one(job):
     tmp_fd, tmp_path = _tempfile.mkstemp(suffix=".jpg")
     os.close(tmp_fd)
     input_path = src
+    resized_tmp = None
     try:
         if cfg.get("resize_mode", 0):
             from PIL import Image as _Image
@@ -371,6 +372,7 @@ def _compress_one(job):
                 _im = _im.resize((max(1, int(_w * _scale)), max(1, int(_h * _scale))))
                 _fd, input_path = _tempfile.mkstemp(suffix=".jpg")
                 os.close(_fd)
+                resized_tmp = input_path
                 _im.save(input_path, quality=95)
         result = DCTCompressor().compress_image(
             input_path, tmp_path,
@@ -394,6 +396,12 @@ def _compress_one(job):
         except OSError:
             pass
         return i, None, f"{type(exc).__name__}: {exc}"
+    finally:
+        if resized_tmp:
+            try:
+                os.unlink(resized_tmp)   # 缩放临时件用完即删，否则每张图泄一个
+            except OSError:
+                pass
 
 
 class CompressWorker(QThread):
@@ -923,9 +931,13 @@ class MainWindow(QMainWindow):
         for seg in (self.tier_seg, self.set_tier_seg):
             for btn, name in zip(seg._buttons, tr(code, "tiers")):
                 btn.setText(name)
+        self.resize_combo.blockSignals(True)
         self.resize_combo.clear()
         self.resize_combo.addItems(tr(code, "resize_opts"))
-        self.resize_combo.setCurrentIndex(self.settings.get("resize_mode"))
+        self.resize_combo.setCurrentIndex(
+            max(0, min(self.settings.get("resize_mode"),
+                       self.resize_combo.count() - 1)))
+        self.resize_combo.blockSignals(False)
 
     def _on_tier_changed(self, i):
         self.settings.set("tier", i)
