@@ -404,68 +404,65 @@ def _natural_to_zigzag(tbl):
 
 
 def _quantize_plane(coef_blocks, q_nat):
-    """把每个 8x8 的 DCT 系数按 q_nat 量化，返回 (量化后的整数块, 重建系数块)。"""
+    """把每个 8x8 的 DCT 系数按 q_nat 量化，返回 (量化后的整数块, 重建系数块)。
+
+    coef_blocks: (N,8,8) 数组（批量运算，公式不变）。
+    """
     q = np.asarray(q_nat, dtype=np.float64).reshape(8, 8)
-    qc = []
-    rc = []
-    for blk in coef_blocks:
-        c = np.round(blk / q)
-        qc.append(c)
-        rc.append(c * q)
-    return qc, rc
+    qc = np.round(np.asarray(coef_blocks, dtype=np.float64) / q)
+    return qc, qc * q
 
 
 def _reconstruct(qc, q_nat, h, w):
+    """批量 IDCT 重建 (N,8,8) 量化块 -> (h,w) 像素平面（公式不变）。"""
     q = np.asarray(q_nat, dtype=np.float64).reshape(8, 8)
-    out = np.zeros((h, w), dtype=np.float64)
-    k = 0
-    for by in range(0, h, 8):
-        for bx in range(0, w, 8):
-            out[by:by + 8, bx:bx + 8] = idct(qc[k] * q) + 128.0
-            k += 1
-    return np.clip(np.round(out), 0, 255)
+    qc = np.asarray(qc, dtype=np.float64)
+    rec = M8.T @ (qc * q) @ M8 + 128.0          # (N,8,8)
+    ny, nx = (h + 7) // 8, (w + 7) // 8
+    out = (rec.reshape(ny, nx, 8, 8)
+           .transpose(0, 2, 1, 3).reshape(ny * 8, nx * 8))
+    return np.clip(np.round(out[:h, :w]), 0, 255)
 
 
 def _min_iq(plane: np.ndarray, q_nat) -> int:
-    """ 该分量里「最小非零量化系数」的绝对值（minIQSymbol）。"""
+    """ 该分量里「最小非零量化系数」的绝对值（批量 FDCT，公式不变）。"""
     q = np.asarray(q_nat, dtype=np.float64).reshape(8, 8)
     h, w = plane.shape
     h8, w8 = (h + 7) // 8 * 8, (w + 7) // 8 * 8
     p = np.full((h8, w8), 128.0)
     p[:h, :w] = plane
-    mn = None
-    for by in range(0, h8, 8):
-        for bx in range(0, w8, 8):
-            c = np.round(fdct(p[by:by + 8, bx:bx + 8] - 128.0) / q).astype(int).ravel()
-            v = np.abs(c)
-            v = v[v > 0]
-            if v.size:
-                m = int(v.min())
-                mn = m if mn is None else min(mn, m)
-    return 0 if mn is None else mn
+    blocks = _blocks_of(p, h8, w8)
+    c = np.abs(np.round(blocks / q).astype(int))
+    nz = c[c > 0]
+    return int(nz.min()) if nz.size else 0
 
 
 def _blocks_of(plane: np.ndarray, h8: int, w8: int):
-    blocks = []
-    for by in range(0, h8, 8):
-        for bx in range(0, w8, 8):
-            blocks.append(fdct(plane[by:by + 8, bx:bx + 8] - 128.0))
-    return blocks
+    """把 (h8,w8) 平面切成 8x8 块并批量 FDCT，返回 (N,8,8)（公式不变）。"""
+    p = np.asarray(plane, dtype=np.float64)[:h8, :w8] - 128.0
+    blocks = (p.reshape(h8 // 8, 8, w8 // 8, 8)
+              .transpose(0, 2, 1, 3).reshape(-1, 8, 8))
+    return M8 @ blocks @ M8.T
 
 
-def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf):
+def _coef_plane(blocks, h, w):
+    """源系数平面（与 AQF 无关，搜索前算一次即可）。"""
+    ny, nx = (h + 7) // 8, (w + 7) // 8
+    plane = (np.round(np.asarray(blocks, dtype=np.float64)).astype(np.int32)
+             .reshape(ny, nx, 8, 8).transpose(0, 2, 1, 3)
+             .reshape(ny * 8, nx * 8))
+    return plane[:h, :w]
+
+
+def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf, coef_plane=None):
     """对一个 tile 在给定 AQF 下求 score（复用 myJQevalBlck 的三分项）。"""
     alpha = set_calc_qmat_weight(aqf, min_aqf, max_aqf)
     q_new = calc_quant_mat(aqf, alpha, q_src, STD_LUMA)
     qc, _ = _quantize_plane(blocks, q_new)
     h, w = orig.shape
     recon = _reconstruct(qc, q_new, h, w)
-    coef_plane = np.zeros((h, w), dtype=np.int32)
-    k = 0
-    for by in range(0, h, 8):
-        for bx in range(0, w, 8):
-            coef_plane[by:by + 8, bx:bx + 8] = np.round(blocks[k]).astype(np.int32)
-            k += 1
+    if coef_plane is None:
+        coef_plane = _coef_plane(blocks, h, w)
     gate = gate_measure(orig, recon)
     score, a, b, c = my_jq_eval(orig, recon, coef_plane, gate)
     return score, gate, a, b, c
@@ -476,8 +473,11 @@ def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_i
     thr = 0.0
     s = MqfSearch(min_aqf, max_aqf, start)
     best = None
+    blocks = np.asarray(blocks, dtype=np.float64)
+    coef_plane = _coef_plane(blocks, orig.shape[0], orig.shape[1])
     for _ in range(max_iter):
-        score, gate, a, b, c = _eval_region(orig, blocks, q_src, s.cur, min_aqf, max_aqf)
+        score, gate, a, b, c = _eval_region(orig, blocks, q_src, s.cur,
+                                            min_aqf, max_aqf, coef_plane)
         thr = update_qualthr(thr, gate)
         if score >= thr:
             best = (s.cur, score)
@@ -614,14 +614,6 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     alpha_max = set_calc_qmat_weight(max_m, min_aqf, max_aqf)
     q_final = calc_quant_mat(max_m, alpha_max, q_src, STD_LUMA)
 
-    q_tile = {}
-    for ty in range(nt_y):
-        for tx in range(nt_x):
-            a = set_calc_qmat_weight(float(aqf_map[ty, tx]), min_aqf, max_aqf)
-            q_tile[(ty, tx)] = np.asarray(
-                calc_quant_mat(float(aqf_map[ty, tx]), a, q_src, STD_LUMA),
-                dtype=np.float64).reshape(8, 8)
-
     # ---- (3b) 色度 AQF (recalc_final): AQF_uv = AQF + (maxAQF − AQF)·s ----
     satM = saturation_proxy(cb, cr)
     aqf_uv = recalc_chroma_aqf(max_m, max_aqf, satM, lmc=0)
@@ -630,26 +622,6 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     if verbose:
         print(f"satM≈{satM:.3f}  AQF_uv={aqf_uv:.2f}  (luma AQF={max_m:.2f})")
 
-    # ---- (4) 两段量化: e=round(c/Q_final); e!=0 → e=round(c/Q_tile) ----
-    qf = np.asarray(q_final, dtype=np.float64).reshape(8, 8)
-    recon = np.zeros((h8, w8), dtype=np.float64)
-    for ty in range(nt_y):
-        for tx in range(nt_x):
-            y0, x0 = ty * TS, tx * TS
-            y1, x1 = min(h8, y0 + TS), min(w8, x0 + TS)
-            qtv = q_tile[(ty, tx)]
-            for by in range(y0, y1, 8):
-                for bx in range(x0, x1, 8):
-                    if src_blocks is not None:
-                        blk = src_blocks[(by // 8) * (w8 // 8) + (bx // 8)]
-                    else:
-                        blk = fdct(yp[by:by + 8, bx:bx + 8] - 128.0)
-                    e = np.round(blk / qf)
-                    nz = e != 0
-                    e2 = np.round(blk / qtv)
-                    e = np.where(nz, e2, 0)
-                    recon[by:by + 8, bx:bx + 8] = idct(e * qf) + 128.0
-    recon = np.clip(np.round(recon), 0, 255)
 
     if verbose:
         print(f"\nmaxAQF = {max_m:.2f}  最终亮度量化表 (自然序):", q_final[:16], "...")
