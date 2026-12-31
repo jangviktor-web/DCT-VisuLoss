@@ -548,7 +548,7 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     yp[:h, :w] = y
 
     qt = getattr(src, "quantization", None)
-    # PIL 的 quantization 已是自然序（de-zigzag 过），直接用
+    # PIL 的 quantization 已是自然序（libjpeg de-zigzag 过，实测确认），直接用
     q_src = list(qt[0]) if (qt and 0 in qt) else list(STD_LUMA)
     q_chroma = list(qt[1]) if (qt and 1 in qt) else list(STD_CHROMA)
 
