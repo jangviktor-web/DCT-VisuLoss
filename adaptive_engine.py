@@ -520,6 +520,23 @@ def _min_iq(plane: np.ndarray, q_nat) -> int:
     return best or 0
 
 
+def _lpf_plane(plane: np.ndarray, strength: float = 1.0) -> np.ndarray:
+    """可分离 [1,2,1]/4 低通（先水平后垂直，边缘复制）；strength∈[0,1] 与原图线性混合。
+
+    ponytail: 固定 3 抽头可分离核，要更大半径再换核表。
+    """
+    s = min(1.0, max(0.0, float(strength)))
+    if s <= 0.0:
+        return plane
+    x = plane.astype(np.float64)
+    p = np.pad(x, ((0, 0), (1, 1)), mode='edge')
+    x = (p[:, :-2] + 2.0 * p[:, 1:-1] + p[:, 2:]) * 0.25
+    p = np.pad(x, ((1, 1), (0, 0)), mode='edge')
+    x = (p[:-2, :] + 2.0 * p[1:-1, :] + p[2:, :]) * 0.25
+    out = plane.astype(np.float64) * (1.0 - s) + x * s
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
 def _blocks_of(plane: np.ndarray, h8: int, w8: int):
     """把 (h8,w8) 平面切成 8x8 块并批量 FDCT，返回 (N,8,8)（公式不变）。"""
     p = np.asarray(plane, dtype=np.float64)[:h8, :w8] - 128.0
@@ -686,8 +703,11 @@ def compress_image(in_path: str, out_path: str, quality=0,
                    tile: int = 0, verbose: bool = False,
                    subsampling: str = '4:2:0', skip_highly_compressed: bool = True,
                    exif: bytes = None, icc_profile: bytes = None,
-                   stp: bool = False):
-    src = ImageOps.exif_transpose(Image.open(in_path))
+                   stp: bool = False, lpf: bool = False, lpf_strength: float = 1.0):
+    _im0 = Image.open(in_path)
+    # 源量化表必须在 exif_transpose 之前取：exif_transpose 返回的新图不带 quantization
+    qt = getattr(_im0, "quantization", None)
+    src = ImageOps.exif_transpose(_im0)
     src.load()
     if src.mode in ("RGBA", "LA", "P"):
         rgba = src.convert("RGBA")
@@ -703,8 +723,9 @@ def compress_image(in_path: str, out_path: str, quality=0,
     h8, w8 = (h + 7) // 8 * 8, (w + 7) // 8 * 8
     yp = np.full((h8, w8), 128, dtype=np.uint8)
     yp[:h, :w] = y
+    # LPF 预处理：只作用于系数生成用的平面，评分原图 yp 不变
+    y_lpf = _lpf_plane(yp, lpf_strength) if lpf else None
 
-    qt = getattr(src, "quantization", None)
     # PIL 的 quantization 已是自然序（libjpeg de-zigzag 过，实测确认），直接用
     q_src = list(qt[0]) if (qt and 0 in qt) else list(STD_LUMA)
     q_chroma = list(qt[1]) if (qt and 1 in qt) else list(STD_CHROMA)
@@ -712,6 +733,8 @@ def compress_image(in_path: str, out_path: str, quality=0,
     # ---- DCT 系数来源：优先从源 JPEG 的 Huffman 流读（本引擎做法），否则退回像素重算 ----
     src_blocks = None   # ndarray (N,8,8)，自然序、已反量化
     try:
+        if lpf:
+            raise RuntimeError('lpf: 系数改从滤波后像素重算，不读源 DCT')
         from jpeg_dct import read_jpeg_dct
         r = read_jpeg_dct(in_path)
         if r is not None and r.get('comps'):
@@ -755,7 +778,9 @@ def compress_image(in_path: str, out_path: str, quality=0,
         y0, x0 = ty * TS, tx * TS
         y1, x1 = min(h8, y0 + TS), min(w8, x0 + TS)
         orig = yp[y0:y1, x0:x1]
-        if src_blocks is not None:
+        if lpf:
+            blocks = _blocks_of(y_lpf[y0:y1, x0:x1], y1 - y0, x1 - x0)
+        elif src_blocks is not None:
             nb_x = w8 // 8
             by0, bx0 = y0 // 8, x0 // 8
             bh, bw = (y1 - y0) // 8, (x1 - x0) // 8
@@ -816,7 +841,9 @@ def compress_image(in_path: str, out_path: str, quality=0,
     # 解码乘回 q_final 即该 tile 自己的量化精度，逐块差异真实进文件。
     from jpeg_writer import write_jpeg, ZIGZAG as ZZ
     nb_x, nb_y = w8 // 8, h8 // 8
-    if src_blocks is not None and len(src_blocks) >= nb_x * nb_y:
+    if lpf:
+        y_coef = _blocks_of(y_lpf, h8, w8).reshape(nb_y, nb_x, 8, 8)
+    elif src_blocks is not None and len(src_blocks) >= nb_x * nb_y:
         y_coef = src_blocks[:nb_x * nb_y].reshape(nb_y, nb_x, 8, 8)
     else:
         y_pad = np.pad(y, ((0, h8 - h), (0, w8 - w)), mode='edge')
@@ -866,9 +893,14 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--stp", action="store_true",
                     help="开启合成图保守判定（默认关闭）")
+    ap.add_argument("--lpf", action="store_true",
+                    help="FDCT 前对亮度平面做 [1,2,1]/4 低通（默认关闭）")
+    ap.add_argument("--lpf-strength", type=float, default=1.0,
+                    help="LPF 强度 0.0-1.0（默认 1.0）")
     args = ap.parse_args()
     compress_image(args.input, args.output, quality=args.quality,
-                   tile=args.tile, verbose=args.verbose, stp=args.stp)
+                   tile=args.tile, verbose=args.verbose, stp=args.stp,
+                   lpf=args.lpf, lpf_strength=args.lpf_strength)
 
 
 if __name__ == "__main__":
