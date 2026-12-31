@@ -427,3 +427,112 @@ def writer_encode_native(seq_comp, blocks, codes, sizes, out):
             out[pos] = 0
             pos += 1
     return pos
+
+
+@njit(cache=True)
+def _alpha_native(aqf, min_aqf, max_aqf):
+    if max_aqf <= min_aqf:
+        return 0.5
+    t = (aqf - min_aqf) / (max_aqf - min_aqf)
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    if t <= 0.5:
+        w = 7.0 * t ** 3 - 8.5 * t ** 2 + 3.5 * t
+    else:
+        u = 2.0 * (1.0 - t)
+        w = 1.0 - (3.5 * u ** 3 - 8.5 * u ** 2 + 7.0 * u) / 4.0
+    if w < 0.0:
+        w = 0.0
+    elif w > 1.0:
+        w = 1.0
+    return w
+
+
+@njit(cache=True)
+def _qmat_native(aqf, alpha, src_table, std_table):
+    if aqf <= 0.0:
+        s = 50.0
+    elif aqf < 50.0:
+        s = 50.0 / aqf
+    else:
+        s = 2.0 - aqf / 50.0
+    q = np.empty((8, 8), dtype=np.float64)
+    for i in range(64):
+        v = src_table[i] * s * (1.0 - alpha) + std_table[i] * alpha
+        if v >= 0:
+            qq = int(np.floor(v + 0.5))
+        else:
+            qq = -int(np.floor(-v + 0.5))
+        if qq >= 1 and src_table[i] > qq / 0.9 and 2 * qq >= src_table[i]:
+            qq = int(qq / 0.9)
+        if qq < 1:
+            qq = 1
+        q[i // 8, i % 8] = qq
+    return q
+
+
+@njit(cache=True)
+def search_region_native(orig, blocks, q_src, std_table, min_aqf, max_aqf,
+                         start, tol, coef_plane, orig_means, m8):
+    """整 tile 括号割线搜索（与 Python MqfSearch 语义一致），返回 (aqf, score, thr)。"""
+    thr = 0.0
+    lo = min_aqf
+    hi = max_aqf
+    cur = start
+    lo_score = 0.0
+    hi_score = 0.0
+    have_lo = False
+    have_hi = False
+    best_aqf = start
+    best_score = 0.0
+    have_best = False
+    for _ in range(20):
+        alpha = _alpha_native(cur, min_aqf, max_aqf)
+        q_new = _qmat_native(cur, alpha, q_src, std_table)
+        score, gate, a, b, c = eval_region_native(
+            orig, blocks, q_new, coef_plane, orig_means, m8)
+        if gate > 0.2:
+            inc = (0.5 * gate) ** 2
+            if inc > 0.15:
+                inc = 0.15
+            thr = thr + inc
+            if thr > 0.9:
+                thr = 0.9
+        if score >= thr:
+            best_aqf = cur
+            best_score = score
+            have_best = True
+        # MqfSearch.step
+        if abs(score - thr) < tol:
+            break
+        if score >= thr:
+            hi = cur
+            hi_score = score
+            have_hi = True
+        else:
+            lo = cur
+            lo_score = score
+            have_lo = True
+        if hi - lo < 0.1:
+            cur = hi
+            break
+        nxt = -1.0
+        have_nxt = False
+        if have_lo and have_hi:
+            denom = hi_score - lo_score
+            if abs(denom) > 1e-12:
+                nxt = (lo * (hi_score - thr) - hi * (lo_score - thr)) / denom
+                have_nxt = True
+        if (not have_nxt) or nxt <= lo or nxt >= hi or abs(nxt - cur) < 0.5:
+            nxt = 0.5 * (lo + hi)
+        step = 0.5 * abs(hi - lo)
+        if step > 8.0:
+            step = 8.0
+        if abs(nxt - cur) > step:
+            nxt = cur + (step if nxt > cur else -step)
+        cur = nxt
+    if not have_best:
+        return start, 0.0, thr
+    return best_aqf, best_score, thr
