@@ -444,12 +444,19 @@ def _min_iq(plane: np.ndarray, q_nat) -> int:
     q = np.asarray(q_nat, dtype=np.float64).reshape(8, 8)
     h, w = plane.shape
     h8, w8 = (h + 7) // 8 * 8, (w + 7) // 8 * 8
-    p = np.full((h8, w8), 128.0)
-    p[:h, :w] = plane
-    blocks = _blocks_of(p, h8, w8)
-    c = np.abs(np.round(blocks / q).astype(int))
-    nz = c[c > 0]
-    return int(nz.min()) if nz.size else 0
+    best = None
+    for y0 in range(0, h8, 512):  # 分条算，避免整图 float64 平面+系数双份大分配
+        y1 = min(h8, y0 + 512)
+        p = np.full((y1 - y0, w8), 128.0)
+        p[:max(0, min(y1, h) - y0), :w] = plane[y0:min(y1, h)]
+        c = np.abs(np.round(_blocks_of(p, y1 - y0, w8) / q).astype(int))
+        nz = c[c > 0]
+        if nz.size:
+            m = int(nz.min())
+            best = m if best is None else min(best, m)
+            if best == 1:
+                break
+    return best or 0
 
 
 def _blocks_of(plane: np.ndarray, h8: int, w8: int):
@@ -552,8 +559,12 @@ def saturation_proxy(cb: np.ndarray, cr: np.ndarray) -> float:
 
     用简化代理：|Cb-128|,|Cr-128| 的合成幅度超过阈值算一个。
     """
-    d = np.sqrt((cb - 128.0) ** 2 + (cr - 128.0) ** 2)
-    return float((d > 40.0).mean())
+    cnt = tot = 0
+    for y0 in range(0, cb.shape[0], 512):
+        a = cb[y0:y0+512].astype(np.float32) - 128.0
+        b = cr[y0:y0+512].astype(np.float32) - 128.0
+        cnt += int((a*a + b*b > 1600.0).sum()); tot += a.size
+    return cnt / tot if tot else 0.0
 
 
 def recalc_chroma_aqf(aqf: float, max_aqf: float, satM: float, lmc: int) -> float:
@@ -579,12 +590,12 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
         src = bg
     img = src.convert("YCbCr")
     y_img, cb_img, cr_img = img.split()
-    y = np.asarray(y_img).astype(np.float64)
-    cb = np.asarray(cb_img).astype(np.float64)
-    cr = np.asarray(cr_img).astype(np.float64)
+    y = np.asarray(y_img)   # uint8 常驻，tile 内再转 float64（大图省 3 份整图 float64）
+    cb = np.asarray(cb_img)
+    cr = np.asarray(cr_img)
     h, w = y.shape
     h8, w8 = (h + 7) // 8 * 8, (w + 7) // 8 * 8
-    yp = np.full((h8, w8), 128.0)
+    yp = np.full((h8, w8), 128, dtype=np.uint8)
     yp[:h, :w] = y
 
     qt = getattr(src, "quantization", None)
@@ -603,7 +614,7 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
             ZIG = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
                    35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
             # 向量化反量化+去 zigzag，单 ndarray 存全部块（大图省数百 MB 对象开销）
-            raw = np.asarray(c0['blocks'], dtype=np.float64) * np.asarray(qz, dtype=np.float64)
+            raw = np.asarray(c0['blocks'], dtype=np.float32) * np.asarray(qz, dtype=np.float32)
             nat = np.empty_like(raw)
             nat[:, ZIG] = raw
             src_blocks = nat.reshape(-1, 8, 8)
@@ -691,12 +702,12 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     from jpeg_writer import write_jpeg, ZIGZAG as ZZ
     nb_x, nb_y = w8 // 8, h8 // 8
     if src_blocks is not None and len(src_blocks) >= nb_x * nb_y:
-        y_coef = np.asarray(src_blocks[:nb_x * nb_y], dtype=np.float64).reshape(nb_y, nb_x, 8, 8)
+        y_coef = src_blocks[:nb_x * nb_y].reshape(nb_y, nb_x, 8, 8)
     else:
         y_pad = np.pad(y, ((0, h8 - h), (0, w8 - w)), mode='edge')
         y_coef = _blocks_of(y_pad, h8, w8).reshape(nb_y, nb_x, 8, 8)
     qf = np.asarray(q_final, dtype=np.float64).reshape(8, 8)
-    y_q = np.zeros_like(y_coef)
+    y_blocks = np.empty((nb_y * nb_x, 64), dtype=np.int32)
     for ty in range(nt_y):
         for tx in range(nt_x):
             by0, bx0 = ty * TS // 8, tx * TS // 8
@@ -705,9 +716,11 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
             alpha_t = set_calc_qmat_weight(float(aqf_map[ty, tx]), min_aqf, max_aqf)
             q_tile = np.asarray(calc_quant_mat(float(aqf_map[ty, tx]), alpha_t,
                                                q_src, STD_LUMA), dtype=np.float64).reshape(8, 8)
-            tile_coef = y_coef[by0:by1, bx0:bx1]
-            y_q[by0:by1, bx0:bx1] = np.round(np.round(tile_coef / q_tile) * q_tile / qf)
-    y_blocks = y_q.reshape(-1, 64)[:, ZZ].astype(np.int64)
+            tile_coef = np.asarray(y_coef[by0:by1, bx0:bx1], dtype=np.float64)
+            qv = np.round(np.round(tile_coef / q_tile) * q_tile / qf)
+            idx = (np.arange(by0, by1)[:, None] * nb_x + np.arange(bx0, bx1)[None, :]).ravel()
+            y_blocks[idx] = qv.reshape(-1, 64)[:, ZZ].astype(np.int32)
+    del y_coef, src_blocks, yp, y
 
     def chroma_blocks(plane):
         if subsampling == '4:4:4':
@@ -719,7 +732,7 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
             p = p.reshape(ph, 2, pw, 2).mean(axis=(1, 3))
         coef = _blocks_of(p, ph, pw)
         qc = np.asarray(q_chroma_new, dtype=np.float64).reshape(8, 8)
-        return np.round(coef / qc).reshape(-1, 64)[:, ZZ].astype(np.int64)
+        return np.round(coef / qc).reshape(-1, 64)[:, ZZ].astype(np.int32)
 
     write_jpeg(out_path, w, h, y_blocks, chroma_blocks(cb), chroma_blocks(cr),
                q_final, q_chroma_new, subsampling=subsampling,
