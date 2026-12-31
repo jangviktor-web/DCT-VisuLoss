@@ -181,3 +181,105 @@ def eval_region_native(orig, blocks, q_new, coef_plane, orig_means, m8):
     c = ok / total if total else 0.0
     score = (a ** 1.5) * b * (c ** 0.5)
     return score, gate, a, b, c
+
+
+@njit(cache=True)
+def _decode_symbol(data, state, counts, symbols, mincode, maxcode, valptr):
+    """state = [pos, bitbuf, bitcnt]；canonical Huffman 解一个符号。"""
+    code = 0
+    for length in range(1, 17):
+        # 取 1 bit
+        while state[2] < 1:
+            if state[0] < len(data):
+                b = data[state[0]]
+                state[0] += 1
+                if b == 0xFF:
+                    nxt = data[state[0]] if state[0] < len(data) else 0
+                    if nxt == 0x00:
+                        state[0] += 1
+                    else:
+                        b = 0xFF
+                        state[0] = len(data)
+                state[1] = (state[1] << 8) | b
+                state[2] += 8
+            else:
+                state[1] = (state[1] << 8) | 0xFF
+                state[2] += 8
+        bit = (state[1] >> (state[2] - 1)) & 1
+        state[2] -= 1
+        code = (code << 1) | bit
+        if counts[length - 1] and code <= maxcode[length - 1]:
+            return symbols[valptr[length - 1] + code - mincode[length - 1]]
+    return -1
+
+
+@njit(cache=True)
+def _receive(data, state, s):
+    if s == 0:
+        return 0
+    while state[2] < s:
+        if state[0] < len(data):
+            b = data[state[0]]
+            state[0] += 1
+            if b == 0xFF:
+                nxt = data[state[0]] if state[0] < len(data) else 0
+                if nxt == 0x00:
+                    state[0] += 1
+                else:
+                    b = 0xFF
+                    state[0] = len(data)
+            state[1] = (state[1] << 8) | b
+            state[2] += 8
+        else:
+            state[1] = (state[1] << 8) | 0xFF
+            state[2] += 8
+    v = (state[1] >> (state[2] - s)) & ((1 << s) - 1)
+    state[2] -= s
+    if v < (1 << (s - 1)):
+        v -= (1 << s) - 1
+    return v
+
+
+@njit(cache=True)
+def decode_scan_native(data, dc_counts, dc_symbols, dc_mincode, dc_maxcode, dc_valptr,
+                       ac_counts, ac_symbols, ac_mincode, ac_maxcode, ac_valptr,
+                       comp_h, comp_v, comp_td, comp_ta, comp_bw,
+                       mcux, mcuy, out0, out1, out2):
+    """整段熵解码（无 restart marker）。outN: (bw*bh, 64) zigzag 系数，光栅序。"""
+    state = np.zeros(3, dtype=np.int64)
+    preds = np.zeros(3, dtype=np.int64)
+    for my in range(mcuy):
+        for mx in range(mcux):
+            for ci in range(3):
+                for by in range(comp_v[ci]):
+                    for bx in range(comp_h[ci]):
+                        blk = np.zeros(64, dtype=np.int64)
+                        td = comp_td[ci]
+                        ta = comp_ta[ci]
+                        s = _decode_symbol(data, state, dc_counts[td], dc_symbols[td],
+                                           dc_mincode[td], dc_maxcode[td], dc_valptr[td])
+                        preds[ci] += _receive(data, state, s)
+                        blk[0] = preds[ci]
+                        k = 1
+                        while k < 64:
+                            rs = _decode_symbol(data, state, ac_counts[ta], ac_symbols[ta],
+                                                ac_mincode[ta], ac_maxcode[ta], ac_valptr[ta])
+                            r = rs >> 4
+                            s = rs & 15
+                            if s == 0:
+                                if r == 15:
+                                    k += 16
+                                    continue
+                                break
+                            k += r
+                            if k < 64:
+                                blk[k] = _receive(data, state, s)
+                            k += 1
+                        idx = (my * comp_v[ci] + by) * comp_bw[ci] + (mx * comp_h[ci] + bx)
+                        if ci == 0:
+                            out0[idx] = blk
+                        elif ci == 1:
+                            out1[idx] = blk
+                        else:
+                            out2[idx] = blk
+    return True
