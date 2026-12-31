@@ -1043,7 +1043,7 @@ function runWorker(payload,onProgress){
       else { worker.terminate(); currentWorker=null;
         reject(new Error(e.data.message)); }
     };
-    worker.onerror=e=>{ worker.terminate(); currentWorker=null; reject(e); };
+    worker.onerror=e=>{ worker.terminate(); currentWorker=null; reject(new Error(e.message||'worker blocked')); };
     const transfer=[payload.y,payload.cb,payload.cr];
     if (payload.srcBlocks) transfer.push(payload.srcBlocks);
     worker.postMessage(payload,transfer);
@@ -1055,7 +1055,17 @@ async function compressOne(item,onProgress){
   const isJpeg=buf[0]===0xFF&&buf[1]===0xD8;
   if (cfg.skip_highly && isJpeg && highlyCompressed(buf))
     return {skipped:true};
-  const bmp=await createImageBitmap(file);
+  let bmp;
+  try { bmp=await createImageBitmap(file); }
+  catch (e) {
+    bmp=await new Promise((resolve,reject)=>{
+      const img=new Image(); const url=URL.createObjectURL(file);
+      img.onload=()=>{ URL.revokeObjectURL(url); resolve(img); };
+      img.onerror=()=>{ URL.revokeObjectURL(url); reject(new Error('图片解码失败')); };
+      img.src=url;
+    });
+    bmp.width=bmp.naturalWidth; bmp.height=bmp.naturalHeight;
+  }
   const [w,h,scale]=resizeDims(bmp.width,bmp.height);
   const canvas=document.createElement('canvas'); canvas.width=w; canvas.height=h;
   const ctx=canvas.getContext('2d',{willReadFrequently:true});
@@ -1077,12 +1087,21 @@ async function compressOne(item,onProgress){
     }
     // 未缩放时才可用源 DCT 系数
     const dct=(isJpeg&&scale===1&&typeof readJpegDct==='function')?readJpegDct(buf):null;
-    bytes=await runWorker({
+    const payload={
       width:w,height:h,y:y.buffer,cb:cb.buffer,cr:cr.buffer,
       srcBlocks:dct?dct.comps[0].blocks.buffer:null,
       srcQz:dct?dct.qtables[dct.comps[0].tq]:null,
       tier:cfg.tier,subsampling:cfg.protect_444?'4:4:4':'4:2:0'
-    },onProgress);
+    };
+    try {
+      bytes=await runWorker(payload,onProgress);
+    } catch (workerErr) {
+      // Worker 被宿主 CSP 拦截时回退主线程（单文件部署常见）
+      const r=compressSmart({width:w,height:h,y,cb,cr,
+        srcBlocks:dct?dct.comps[0].blocks:null,srcQz:payload.srcQz,
+        tier:cfg.tier,subsampling:payload.subsampling,onProgress});
+      bytes=r.bytes;
+    }
   }
   if (cfg.preserve_exif && isJpeg) bytes=injectExif(bytes,extractExif(buf));
   if (cfg.keep_if_larger && bytes.length>=file.size && scale===1)
