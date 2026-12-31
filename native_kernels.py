@@ -283,3 +283,147 @@ def decode_scan_native(data, dc_counts, dc_symbols, dc_mincode, dc_maxcode, dc_v
                         else:
                             out2[idx] = blk
     return True
+
+
+@njit(cache=True)
+def _cat(v, cap):
+    a = v if v >= 0 else -v
+    c = 0
+    while a:
+        c += 1
+        a >>= 1
+    return c if c < cap else cap
+
+
+@njit(cache=True)
+def writer_freq_native(seq_comp, blocks):
+    """统计 4 个 Huffman 上下文（dc0/ac0/dc1/ac1）的符号频次。"""
+    freq = np.zeros((4, 256), dtype=np.int64)
+    prev = np.zeros(3, dtype=np.int64)
+    for i in range(seq_comp.shape[0]):
+        comp = seq_comp[i]
+        dc_id = 0 if comp == 0 else 2
+        ac_id = 1 if comp == 0 else 3
+        blk = blocks[i]
+        diff = blk[0] - prev[comp]
+        prev[comp] = blk[0]
+        freq[dc_id, _cat(diff, 11)] += 1
+        prev_k = 1
+        for k in range(1, 64):
+            if blk[k] != 0:
+                r = k - prev_k
+                while r > 15:
+                    freq[ac_id, 0xF0] += 1
+                    r -= 16
+                freq[ac_id, (r << 4) | _cat(blk[k], 10)] += 1
+                prev_k = k + 1
+        if prev_k < 64:
+            freq[ac_id, 0x00] += 1
+    return freq
+
+
+@njit(cache=True)
+def writer_encode_native(seq_comp, blocks, codes, sizes, out):
+    """按给定码表编码扫描段到 out 缓冲，返回写入字节数。"""
+    prev = np.zeros(3, dtype=np.int64)
+    acc = 0
+    nbits = 0
+    pos = 0
+    for i in range(seq_comp.shape[0]):
+        comp = seq_comp[i]
+        dc_id = 0 if comp == 0 else 2
+        ac_id = 1 if comp == 0 else 3
+        blk = blocks[i]
+        diff = blk[0] - prev[comp]
+        prev[comp] = blk[0]
+        cat = _cat(diff, 11)
+        # put code
+        acc = (acc << sizes[dc_id, cat]) | codes[dc_id, cat]
+        nbits += sizes[dc_id, cat]
+        while nbits >= 8:
+            nbits -= 8
+            b = (acc >> nbits) & 0xFF
+            out[pos] = b
+            pos += 1
+            if b == 0xFF:
+                out[pos] = 0
+                pos += 1
+        acc &= (1 << nbits) - 1 if nbits else 0
+        if cat:
+            raw = diff if diff >= 0 else diff + (1 << cat) - 1
+            acc = (acc << cat) | raw
+            nbits += cat
+            while nbits >= 8:
+                nbits -= 8
+                b = (acc >> nbits) & 0xFF
+                out[pos] = b
+                pos += 1
+                if b == 0xFF:
+                    out[pos] = 0
+                    pos += 1
+            acc &= (1 << nbits) - 1 if nbits else 0
+        prev_k = 1
+        for k in range(1, 64):
+            if blk[k] != 0:
+                r = k - prev_k
+                while r > 15:
+                    acc = (acc << sizes[ac_id, 0xF0]) | codes[ac_id, 0xF0]
+                    nbits += sizes[ac_id, 0xF0]
+                    while nbits >= 8:
+                        nbits -= 8
+                        b = (acc >> nbits) & 0xFF
+                        out[pos] = b
+                        pos += 1
+                        if b == 0xFF:
+                            out[pos] = 0
+                            pos += 1
+                    acc &= (1 << nbits) - 1 if nbits else 0
+                    r -= 16
+                cc = _cat(blk[k], 10)
+                sym = (r << 4) | cc
+                acc = (acc << sizes[ac_id, sym]) | codes[ac_id, sym]
+                nbits += sizes[ac_id, sym]
+                while nbits >= 8:
+                    nbits -= 8
+                    b = (acc >> nbits) & 0xFF
+                    out[pos] = b
+                    pos += 1
+                    if b == 0xFF:
+                        out[pos] = 0
+                        pos += 1
+                acc &= (1 << nbits) - 1 if nbits else 0
+                raw = blk[k] if blk[k] >= 0 else blk[k] + (1 << cc) - 1
+                acc = (acc << cc) | raw
+                nbits += cc
+                while nbits >= 8:
+                    nbits -= 8
+                    b = (acc >> nbits) & 0xFF
+                    out[pos] = b
+                    pos += 1
+                    if b == 0xFF:
+                        out[pos] = 0
+                        pos += 1
+                acc &= (1 << nbits) - 1 if nbits else 0
+                prev_k = k + 1
+        if prev_k < 64:
+            acc = (acc << sizes[ac_id, 0]) | codes[ac_id, 0]
+            nbits += sizes[ac_id, 0]
+            while nbits >= 8:
+                nbits -= 8
+                b = (acc >> nbits) & 0xFF
+                out[pos] = b
+                pos += 1
+                if b == 0xFF:
+                    out[pos] = 0
+                    pos += 1
+            acc &= (1 << nbits) - 1 if nbits else 0
+    if nbits:
+        pad = 8 - nbits
+        acc = (acc << pad) | ((1 << pad) - 1)
+        b = acc & 0xFF
+        out[pos] = b
+        pos += 1
+        if b == 0xFF:
+            out[pos] = 0
+            pos += 1
+    return pos
