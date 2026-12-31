@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DCT-VisuLoss 本地压缩</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #1a1d21; }
+  main { max-width: 720px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: #6b7280; font-size: 14px; margin-bottom: 20px; }
+  #drop { border: 2px dashed #c3cad4; border-radius: 16px; background: #fff;
+          padding: 56px 16px; text-align: center; cursor: pointer; transition: .15s; }
+  #drop.over { border-color: #2563eb; background: #eff6ff; }
+  #drop .big { font-size: 17px; font-weight: 600; }
+  #drop .small { color: #6b7280; font-size: 13px; margin-top: 6px; }
+  .row { display: flex; gap: 12px; align-items: center; margin: 16px 0; flex-wrap: wrap; }
+  select, button { font-size: 14px; padding: 8px 14px; border-radius: 10px; border: 1px solid #c3cad4; background: #fff; }
+  button.primary { background: #2563eb; color: #fff; border-color: #2563eb; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #bar { height: 6px; background: #e5e7eb; border-radius: 3px; overflow: hidden; display: none; }
+  #bar > div { height: 100%; width: 0; background: #2563eb; transition: width .1s; }
+  #result { display: none; background: #fff; border-radius: 16px; padding: 16px; margin-top: 16px; }
+  #result img { max-width: 100%; border-radius: 8px; }
+  .stats { font-size: 14px; margin: 10px 0; line-height: 1.7; }
+  .stats b { color: #16a34a; }
+</style>
+</head>
+<body>
+<main>
+  <h1>DCT-VisuLoss 图片压缩</h1>
+  <div class="sub">纯浏览器本地处理，图片不上传服务器。逐块自适应量化，画质优先。</div>
+  <div id="drop">
+    <div class="big">拖放图片到这里，或点击选择</div>
+    <div class="small">支持 JPG / PNG / WebP / BMP，批量逐张处理</div>
+  </div>
+  <input type="file" id="file" accept="image/*" multiple hidden>
+  <div class="row">
+    <label>档位
+      <select id="tier">
+        <option value="0">均衡</option>
+        <option value="1">强力</option>
+        <option value="2">极致</option>
+      </select>
+    </label>
+    <label>色度
+      <select id="sub">
+        <option value="4:2:0">4:2:0（更小）</option>
+        <option value="4:4:4">4:4:4（保色）</option>
+      </select>
+    </label>
+  </div>
+  <div id="bar"><div></div></div>
+  <div id="result">
+    <img id="preview" alt="">
+    <div class="stats" id="stats"></div>
+    <button class="primary" id="download">下载压缩后图片</button>
+  </div>
+</main>
+<script src="engine.js"></script>
+<script>
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('file');
+const bar = document.getElementById('bar');
+const barFill = bar.querySelector('div');
+let downloadUrl = null, downloadName = 'compressed.jpg';
+
+drop.onclick = () => fileInput.click();
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); handleFiles(e.dataTransfer.files); };
+fileInput.onchange = () => handleFiles(fileInput.files);
+
+async function handleFiles(files) {
+  for (const file of files) await compressFile(file);
+}
+
+async function compressFile(file) {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  const bmp = await createImageBitmap(file);
+  const w = bmp.width, h = bmp.height;
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(bmp, 0, 0);
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  const y = new Float64Array(w * h), cb = new Float64Array(w * h), cr = new Float64Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+    y[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    cb[i] = -0.168736 * r - 0.331264 * g + 0.5 * b + 128;
+    cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
+  }
+  const dct = (buf[0] === 0xFF && buf[1] === 0xD8) ? readJpegDct(buf) : null;
+  bar.style.display = 'block';
+  barFill.style.width = '0%';
+  const t0 = performance.now();
+  const bytes = await runWorker({
+    width: w, height: h,
+    y: y.buffer, cb: cb.buffer, cr: cr.buffer,
+    srcBlocks: dct ? dct.comps[0].blocks.buffer : null,
+    srcQz: dct ? dct.qtables[dct.comps[0].tq] : null,
+    tier: +document.getElementById('tier').value,
+    subsampling: document.getElementById('sub').value
+  });
+  bar.style.display = 'none';
+  const secs = ((performance.now() - t0) / 1000).toFixed(2);
+  const blob = new Blob([bytes], { type: 'image/jpeg' });
+  if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+  downloadUrl = URL.createObjectURL(blob);
+  downloadName = file.name.replace(/\.[^.]+$/, '') + '_optimized.jpg';
+  document.getElementById('preview').src = downloadUrl;
+  const pct = (100 * (1 - bytes.length / file.size)).toFixed(1);
+  document.getElementById('stats').innerHTML =
+    `${file.name}（${w}×${h}）<br>原图 ${(file.size / 1024).toFixed(1)} KB → 压缩后 <b>${(bytes.length / 1024).toFixed(1)} KB</b>，减小 ${pct}%<br>本地耗时 ${secs} 秒，图片未离开你的浏览器`;
+  document.getElementById('result').style.display = 'block';
+}
+
+function runWorker(payload) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker('worker.js');
+    worker.onmessage = e => {
+      if (e.data.type === 'progress') barFill.style.width = (e.data.p * 100) + '%';
+      else if (e.data.type === 'done') { worker.terminate(); resolve(new Uint8Array(e.data.bytes)); }
+      else { worker.terminate(); reject(new Error(e.data.message)); }
+    };
+    worker.onerror = e => { worker.terminate(); reject(e); };
+    const transfer = [payload.y, payload.cb, payload.cr];
+    if (payload.srcBlocks) transfer.push(payload.srcBlocks);
+    worker.postMessage(payload, transfer);
+  });
+}
+
+document.getElementById('download').onclick = () => {
+  const a = document.createElement('a');
+  a.href = downloadUrl;
+  a.download = downloadName;
+  a.click();
+};
+</script>
+</body>
+</html>
