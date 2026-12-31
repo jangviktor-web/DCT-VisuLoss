@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ /  的 AQ 算法复刻
+=================================
+依据  (..Core, v3.15.x) 的原生代码反汇编整理。
+括号里的 RVA 是  里对应的函数/常量地址（镜像基址）。
+
+用法:
+    python adaptive_engine.py in.jpg out.jpg [--quality 0|1|2] [-v]
+
+依赖: numpy, Pillow
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+
+import numpy as np
+from PIL import Image, ImageOps
+
+# =====================================================================
+# =====================================================================
+
+# 标准 JPEG Annex K 量化表（自然序）/
+STD_LUMA = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+]
+STD_CHROMA = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+]
+
+# init_aqf 的按档默认表
+NEW_AQF = (65.0, 45.0, 40.0)                  # aqspl=0 的 newAQF
+AQ_STEP_TBL = (                              # aqspl=1, 8 档
+    (65.0, 60.0, 50.0, 40.0, 32.0, 26.0, 22.0, 20.0),
+    (45.0, 36.0, 34.0, 32.0, 30.0, 24.0, 20.0, 20.0),
+    (40.0, 32.0, 26.0, 24.0, 22.0, 20.0, 15.0, 12.0),
+)
+MINAQF_TBL = (15.0, 10.0, 10.0)               #
+MAXAQF_TBL = (30.0, 30.0, 20.0)               #
+TOLERANCE_TBL = (0.05, 0.06, 0.08)
+AQ_TBL1 = (0.45, 0.32, 0.16)
+
+EPS_RATIO = 1e-4        # 比值平滑
+RATIO_THR = 0.02        # gate 的比值门限
+GATE_SCORE = 0.75       # gate 单点得分
+GATE_MIN = 0.2          # gate 门限
+QUAL_ADD = 0.15         # qualTHR 单次增量上限
+QUAL_CAP = 0.9          # qualTHR 总上限
+STEP_CAP = 8.0          # AQF 步长上限
+BRACKET_EPS = 0.1       # 括号收敛阈值
+SMOOTH_DIFF = 4.0       # 平滑：邻居最大 − 4
+SMOOTH_FLOOR = 12.0     # 平滑：maxAQF − 12
+
+# zigzag → 自然序 的映射（PIL 的 quantization 是 zigzag 序）
+ZIGZAG = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+
+# =====================================================================
+# 1. setCalcQmatWeight: AQF → 权重 α ∈ [0,1] 的三次曲线
+# =====================================================================
+
+def set_calc_qmat_weight(aqf: float, min_aqf: float, max_aqf: float) -> float:
+    if max_aqf <= min_aqf:
+        return 0.5
+    t = (aqf - min_aqf) / (max_aqf - min_aqf)
+    t = min(1.0, max(0.0, t))
+    if t <= 0.5:
+        w = 7.0 * t ** 3 - 8.5 * t ** 2 + 3.5 * t
+    else:
+        u = 2.0 * (1.0 - t)
+        w = 1.0 - (3.5 * u ** 3 - 8.5 * u ** 2 + 7.0 * u) / 4.0
+    return min(1.0, max(0.0, w))
+
+
+# =====================================================================
+# 2. calcQuantMat: 量化表 = 混合(源表, 标准表) + 0.9 限幅
+# =====================================================================
+
+def calc_quant_mat(aqf: float, alpha: float, src_table, std_table) -> list[int]:
+    if aqf <= 0.0:
+        s = 50.0
+    elif aqf < 50.0:
+        s = 50.0 / aqf
+    else:
+        s = 2.0 - aqf / 50.0
+    out = []
+    for i in range(64):
+        v = src_table[i] * s * (1.0 - alpha) + std_table[i] * alpha
+        q = int(math.floor(v + 0.5)) if v >= 0 else -int(math.floor(-v + 0.5))
+        # 0.9 限幅：若相对源表下降超过 10% 且还没跌过一半，就抬回 0.9 倍
+        if q >= 1 and src_table[i] > q / 0.9 and 2 * q >= src_table[i]:
+            q = int(q / 0.9)
+        out.append(max(1, q))
+    return out
+
+
+# =====================================================================
+# 3. DCT / 像素工具
+# =====================================================================
+
+def _dct_matrix() -> np.ndarray:
+    m = np.zeros((8, 8))
+    for u in range(8):
+        for x in range(8):
+            a = math.sqrt(1.0 / 8.0) if u == 0 else math.sqrt(2.0 / 8.0)
+            m[u, x] = a * math.cos((2 * x + 1) * u * math.pi / 16.0)
+    return m
+
+
+M8 = _dct_matrix()
+
+
+def fdct(block: np.ndarray) -> np.ndarray:
+    return M8 @ block @ M8.T
+
+
+def idct(coef: np.ndarray) -> np.ndarray:
+    return M8.T @ coef @ M8
+
+
+# =====================================================================
+# 4. myJQevalBlck 的三个分项 + 合成
+# =====================================================================
+
+def block_psnr_array(orig: np.ndarray, recon: np.ndarray) -> np.ndarray:
+    """ 每 8x8 块的像素域 PSNR；SSE==0 的块记 1000。"""
+    h, w = orig.shape
+    out = []
+    for by in range(0, h, 8):
+        for bx in range(0, w, 8):
+            d = orig[by:by + 8, bx:bx + 8].astype(np.float64) - recon[by:by + 8, bx:bx + 8].astype(np.float64)
+            sse = float((d * d).sum())
+            if sse == 0.0:
+                out.append(1000.0)
+            else:
+                mse = sse / 64.0
+                out.append(20.0 * math.log10(256.0 / math.sqrt(mse)))
+    return np.asarray(out)
+
+
+def metric_A(block_psnr: np.ndarray) -> float:
+    """ 阈值化平均 → max(1, x/50)。q = min(blockPSNR)。"""
+    q = float(block_psnr.min())
+    lim = min(2.5 * q, 47.5)
+    if lim <= q:
+        x = q
+    else:
+        sel = block_psnr[block_psnr < lim]
+        x = 0.5 * ((float(sel.mean()) if sel.size else q) + q)
+    return 1.0 if x > 50.0 else x / 50.0
+
+
+def metric_B(coef_plane: np.ndarray, gate: float) -> float:
+    """ base − 边界跳变占比（base = 1.5 − 0.4·gate）
+
+    归一化分母（）：N = ((h−1)//8)·w + ((w−1)//8)·h
+      —— 水平边界线 (h−1)//8 条 × 每条 w 个像素
+         + 垂直边界线 (w−1)//8 条 × 每条 h 个像素
+    """
+    h, w = coef_plane.shape
+    base = 1.5
+    if gate > 0.0:
+        base = (1.0 - gate) * 0.4 + 1.1
+    c = coef_plane.astype(np.int32)
+    cnt = 0
+    # 水平边界线：y = 8,16,...  (比较 c[y][x] 与 c[y-1][x])
+    for y in range(8, h, 8):
+        for x in range(1, w):
+            jump = abs(int(c[y, x]) - int(c[y - 1, x]))
+            loc = abs(int(c[y, x]) - int(c[y, x - 1])) + abs(int(c[y - 1, x]) - int(c[y - 1, x - 1]))
+            if jump > base * loc:
+                cnt += 1
+    # 垂直边界线：x = 8,16,...
+    for x in range(8, w, 8):
+        for y in range(1, h):
+            jump = abs(int(c[y, x]) - int(c[y, x - 1]))
+            loc = abs(int(c[y, x]) - int(c[y - 1, x])) + abs(int(c[y, x - 1]) - int(c[y - 1, x - 1]))
+            if jump > base * loc:
+                cnt += 1
+    n = ((h - 1) // 8) * w + ((w - 1) // 8) * h
+    return base - (cnt / n if n else 0.0)
+
+
+def metric_C(orig: np.ndarray, recon: np.ndarray) -> float:
+    """ 4x4 块「重建均值/原图均值」落在 (0.6, 1.4) 的占比。"""
+    h, w = orig.shape
+    cnt = tot = 0
+    for by in range(0, h, 4):
+        for bx in range(0, w, 4):
+            o = float(orig[by:by + 4, bx:bx + 4].mean())
+            r = float(recon[by:by + 4, bx:bx + 4].mean())
+            ratio = (r + EPS_RATIO) / (o + EPS_RATIO)
+            if 0.6 < ratio < 1.4:
+                cnt += 1
+            tot += 1
+    return cnt / tot if tot else 0.0
+
+
+def my_jq_eval(orig, recon, coef_plane, gate) -> tuple[float, float, float, float]:
+    """myJQevalBlck: score = A^1.5 · B · C^0.5"""
+    bp = block_psnr_array(orig, recon)
+    if float(bp.sum()) == 0.0:      # ucomisd xmm0, 0 → IDENTICAL BLOCK
+        return 1.0, 1.0, 1.0, 1.0
+    a = metric_A(bp)
+    b = metric_B(coef_plane, gate)
+    c = metric_C(orig, recon)
+    return (a ** 1.5) * b * (c ** 0.5), a, b, c
+
+
+# =====================================================================
+# 5. gate / qualTHR 累加 / STP
+# =====================================================================
+
+def gate_measure(orig: np.ndarray, recon: np.ndarray) -> float:
+    """ 误差「像纹理、不像块效应」的程度 → gate ∈ [0,1]
+
+    逐像素：ratio = (orig-recon+1e-4)/(orig+recon+1e-4) < 0.02，
+    且与相邻像素的 ratio 也 < 0.02；再算「交叉差分」
+        e_v = max(|orig[y][x]-recon[y+1][x]|, |recon[y][x]-orig[y+1][x]|)   (下邻)
+        e_h = max(|orig[y][x]-recon[y][x+1]|, |recon[y][x]-orig[y][x+1]|)   (右邻)
+    若 d < e < 2d+10（d = orig-recon）→ 记 0.75 分（每像素封顶 1.0）。
+    gate = clamp(3·均值 + 0.3·最大 − 0.25, 0, 1)
+    """
+    o = orig.astype(np.float64)
+    r = recon.astype(np.float64)
+    d = o - r
+    ratio = (d + EPS_RATIO) / (o + r + EPS_RATIO)
+
+    score = np.zeros_like(d)
+
+    # 下邻：orig[y][x] vs recon[y+1][x] / recon[y][x] vs orig[y+1][x]
+    ev = np.maximum(np.abs(o[:-1, :] - r[1:, :]), np.abs(r[:-1, :] - o[1:, :]))
+    ok_v = (ratio[:-1, :] < RATIO_THR) & (ratio[1:, :] < RATIO_THR)
+    dv = d[:-1, :]
+    cv = ok_v & (ev > dv) & (ev < 2.0 * dv + 10.0)
+    score[:-1, :] += np.where(cv, GATE_SCORE, 0.0)
+
+    # 右邻
+    eh = np.maximum(np.abs(o[:, :-1] - r[:, 1:]), np.abs(r[:, :-1] - o[:, 1:]))
+    ok_h = (ratio[:, :-1] < RATIO_THR) & (ratio[:, 1:] < RATIO_THR)
+    dh = d[:, :-1]
+    ch = ok_h & (eh > dh) & (eh < 2.0 * dh + 10.0)
+    score[:, :-1] += np.where(ch, GATE_SCORE, 0.0)
+
+    score = np.minimum(score, 1.0)
+    nx = (orig.shape[1] + 7) // 8
+    ny = (orig.shape[0] + 7) // 8
+    n = max(1, (nx - 1) * (ny - 1))
+    g = 3.0 * float(score.sum()) / n + 0.3 * float(score.max()) - 0.25
+    return min(1.0, max(0.0, g))
+
+
+def update_qualthr(thr: float, gate: float) -> float:
+    """ gate>0.2 → qualTHR += min(0.15, (0.5·gate)^2)，上限 0.9"""
+    if gate > GATE_MIN:
+        inc = min(QUAL_ADD, (0.5 * gate) ** 2)
+        thr = min(QUAL_CAP, thr + inc)
+    return thr
+
+
+def synth_penalty(x: float) -> float:
+    """ 合成图惩罚 —— x>0.6 时 ((min(x,2)−0.6)/1.4)^2 · 0.2"""
+    if x <= 0.6:
+        return 0.0
+    y = min(x, 2.0)
+    return ((y - 0.6) / 1.4) ** 2 * 0.2
+
+
+# =====================================================================
+# 6. AQF 搜索：updateAQFsecant2 / /
+# =====================================================================
+
+class MqfSearch:
+    """括号 + 割线 + 中点回退。score >= THR 视为「够好」，可以更狠地压（降 AQF）。"""
+
+    def __init__(self, lo: float, hi: float, cur: float):
+        self.lo, self.hi, self.cur = lo, hi, cur
+        self.lo_score = None
+        self.hi_score = None
+
+    def step(self, score: float, thr: float, tol: float) -> tuple[float, bool]:
+        if abs(score - thr) < tol:
+            return self.cur, True
+        if score >= thr:
+            self.hi, self.hi_score = self.cur, score
+        else:
+            self.lo, self.lo_score = self.cur, score
+        if self.hi - self.lo < BRACKET_EPS:
+            return self.hi, True
+
+        nxt = None
+        if self.lo_score is not None and self.hi_score is not None:
+            denom = self.hi_score - self.lo_score
+            if abs(denom) > 1e-12:
+                nxt = (self.lo * (self.hi_score - thr) - self.hi * (self.lo_score - thr)) / denom
+        if nxt is None or nxt <= self.lo or nxt >= self.hi or abs(nxt - self.cur) < 0.5:
+            nxt = 0.5 * (self.lo + self.hi)
+        # 首步（）：步长上限 8.0、每次减半
+        step = min(STEP_CAP, 0.5 * abs(self.hi - self.lo))
+        if abs(nxt - self.cur) > step:
+            nxt = self.cur + math.copysign(step, nxt - self.cur)
+        return nxt, False
+
+
+# =====================================================================
+# 7. 平滑 / 边界补值
+# =====================================================================
+
+def handle_last_row_col(aqf_map: np.ndarray) -> np.ndarray:
+    """ 把 AQF 图里 -1 的边界格沿相邻格补上。"""
+    m = aqf_map.copy()
+    h, w = m.shape
+    if h > 1 and w > 1 and m[h - 1, w - 1] == -1:
+        if m[h - 1, w - 2] != -1:
+            m[h - 1, w - 1] = m[h - 1, w - 2]
+        elif m[h - 2, w - 1] != -1:
+            m[h - 1, w - 1] = m[h - 2, w - 1]
+    for j in range(w):
+        if m[h - 1, j] == -1:
+            m[h - 1, j] = m[h - 2, j]
+    for i in range(h):
+        if m[i, w - 1] == -1:
+            m[i, w - 1] = m[i, w - 2]
+    return m
+
+
+def smooth_aqf(aqf_map: np.ndarray, max_aqf: float) -> np.ndarray:
+    """ new = max(cur, max(4 邻居) − 4.0, maxAQF − 12.0)"""
+    h, w = aqf_map.shape
+    out = aqf_map.copy()
+    for i in range(h):
+        for j in range(w):
+            nb = []
+            if i > 0:
+                nb.append(aqf_map[i - 1, j])
+            if j > 0:
+                nb.append(aqf_map[i, j - 1])
+            if i < h - 1:
+                nb.append(aqf_map[i + 1, j])
+            if j < w - 1:
+                nb.append(aqf_map[i, j + 1])
+            v = aqf_map[i, j]
+            if nb:
+                v = max(v, max(nb) - SMOOTH_DIFF)
+            v = max(v, max_aqf - SMOOTH_FLOOR)
+            out[i, j] = v
+    return out
+
+
+# =====================================================================
+# 8. 编码端判定：classify_highly_compressed / safe_cds
+# =====================================================================
+
+def classify_highly_compressed(min_iq) -> bool:
+    """minIQSymbol[] 三个 int16：>6，或后两个都 >10 → 判「已高度压缩」→ 拒绝"""
+    return (min_iq[0] > 6) or (min_iq[1] > 10 and min_iq[2] > 10)
+
+
+def safe_cds(num_components, op_cds, downsmp_f, nres=0, npix=1):
+    """ 色度降采样是否安全"""
+    if num_components != 3:
+        return False
+    if op_cds == 2:                      # CDS_ALLWAYS
+        return True
+    if downsmp_f == (2, 2):              # already YUV420
+        return False
+    if downsmp_f[0] + downsmp_f[1] == 2: # downsampled in one direction
+        return True
+    return (nres / max(1, npix)) <= 0.0002
+
+
+# =====================================================================
+# 9. 主流程：读 JPEG → 8x8 DCT → 搜索 AQF → 用新量化表重写 JPEG
+# =====================================================================
+
+def _zigzag_to_natural(tbl_zz):
+    out = [0] * 64
+    for k, n in enumerate(ZIGZAG):
+        out[n] = int(tbl_zz[k])
+    return out
+
+
+def _natural_to_zigzag(tbl):
+    return [int(tbl[n]) for n in ZIGZAG]
+
+
+def _quantize_plane(coef_blocks, q_nat):
+    """把每个 8x8 的 DCT 系数按 q_nat 量化，返回 (量化后的整数块, 重建系数块)。"""
+    q = np.asarray(q_nat, dtype=np.float64).reshape(8, 8)
+    qc = []
+    rc = []
+    for blk in coef_blocks:
+        c = np.round(blk / q)
+        qc.append(c)
+        rc.append(c * q)
+    return qc, rc
+
+
+def _reconstruct(qc, q_nat, h, w):
+    q = np.asarray(q_nat, dtype=np.float64).reshape(8, 8)
+    out = np.zeros((h, w), dtype=np.float64)
+    k = 0
+    for by in range(0, h, 8):
+        for bx in range(0, w, 8):
+            out[by:by + 8, bx:bx + 8] = idct(qc[k] * q) + 128.0
+            k += 1
+    return np.clip(np.round(out), 0, 255)
+
+
+def _min_iq(plane: np.ndarray, q_nat) -> int:
+    """ 该分量里「最小非零量化系数」的绝对值（minIQSymbol）。"""
+    q = np.asarray(q_nat, dtype=np.float64).reshape(8, 8)
+    h, w = plane.shape
+    h8, w8 = (h + 7) // 8 * 8, (w + 7) // 8 * 8
+    p = np.full((h8, w8), 128.0)
+    p[:h, :w] = plane
+    mn = None
+    for by in range(0, h8, 8):
+        for bx in range(0, w8, 8):
+            c = np.round(fdct(p[by:by + 8, bx:bx + 8] - 128.0) / q).astype(int).ravel()
+            v = np.abs(c)
+            v = v[v > 0]
+            if v.size:
+                m = int(v.min())
+                mn = m if mn is None else min(mn, m)
+    return 0 if mn is None else mn
+
+
+def _blocks_of(plane: np.ndarray, h8: int, w8: int):
+    blocks = []
+    for by in range(0, h8, 8):
+        for bx in range(0, w8, 8):
+            blocks.append(fdct(plane[by:by + 8, bx:bx + 8] - 128.0))
+    return blocks
+
+
+def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf):
+    """对一个 tile 在给定 AQF 下求 score（复用 myJQevalBlck 的三分项）。"""
+    alpha = set_calc_qmat_weight(aqf, min_aqf, max_aqf)
+    q_new = calc_quant_mat(aqf, alpha, q_src, STD_LUMA)
+    qc, _ = _quantize_plane(blocks, q_new)
+    h, w = orig.shape
+    recon = _reconstruct(qc, q_new, h, w)
+    coef_plane = np.zeros((h, w), dtype=np.int32)
+    k = 0
+    for by in range(0, h, 8):
+        for bx in range(0, w, 8):
+            coef_plane[by:by + 8, bx:bx + 8] = np.round(blocks[k]).astype(np.int32)
+            k += 1
+    gate = gate_measure(orig, recon)
+    score, a, b, c = my_jq_eval(orig, recon, coef_plane, gate)
+    return score, gate, a, b, c
+
+
+def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_iter=20):
+    """对一个 tile 跑括号割线搜索（updateAQFsecant2），返回 (aqf, score, thr)。"""
+    thr = 0.0
+    s = MqfSearch(min_aqf, max_aqf, start)
+    best = None
+    for _ in range(max_iter):
+        score, gate, a, b, c = _eval_region(orig, blocks, q_src, s.cur, min_aqf, max_aqf)
+        thr = update_qualthr(thr, gate)
+        if score >= thr:
+            best = (s.cur, score)
+        nxt, done = s.step(score, thr, tol)
+        if done:
+            break
+        s.cur = nxt
+    if best is None:
+        best = (start, 0.0)
+    return best[0], best[1], thr
+
+
+def default_tile_size(w: int, h: int) -> int:
+    """按图像面积分档选 tile 边长：大图用大 tile 控速，小图用小 tile 保精度。"""
+    area = w * h
+    if area > 1363148:
+        return 256
+    if area > 262144:
+        return 128
+    if area > 65536:
+        return 64
+    return 32
+
+
+def saturation_proxy(cb: np.ndarray, cr: np.ndarray) -> float:
+    """satM 的近似：高饱和像素占比（0..1）。
+
+    用简化代理：|Cb-128|,|Cr-128| 的合成幅度超过阈值算一个。
+    """
+    d = np.sqrt((cb - 128.0) ** 2 + (cr - 128.0) ** 2)
+    return float((d > 40.0).mean())
+
+
+def recalc_chroma_aqf(aqf: float, max_aqf: float, satM: float, lmc: int) -> float:
+    """ recalc_final: AQF_uv = AQF + (maxAQF − AQF)·s
+       s = (satM >= 0.15) ? satM : 0 ; lmc==2 时 s *= 0.5
+    """
+    s = satM if satM >= 0.15 else 0.0
+    if lmc == 2:
+        s *= 0.5
+    return aqf + (max_aqf - aqf) * s
+
+
+def compress_image(in_path: str, out_path: str, quality: int = 0,
+                   tile: int = 0, verbose: bool = False):
+    src = ImageOps.exif_transpose(Image.open(in_path))
+    src.load()
+    img = src.convert("YCbCr")
+    y_img, cb_img, cr_img = img.split()
+    y = np.asarray(y_img).astype(np.float64)
+    cb = np.asarray(cb_img).astype(np.float64)
+    cr = np.asarray(cr_img).astype(np.float64)
+    h, w = y.shape
+    h8, w8 = (h + 7) // 8 * 8, (w + 7) // 8 * 8
+    yp = np.full((h8, w8), 128.0)
+    yp[:h, :w] = y
+
+    qt = getattr(src, "quantization", None)
+    # PIL 的 quantization 已是自然序（de-zigzag 过），直接用
+    q_src = list(qt[0]) if (qt and 0 in qt) else list(STD_LUMA)
+    q_chroma = list(qt[1]) if (qt and 1 in qt) else list(STD_CHROMA)
+
+    # ---- DCT 系数来源：优先从源 JPEG 的 Huffman 流读（本引擎做法），否则退回像素重算 ----
+    src_blocks = None   # list[8x8 ndarray]，自然序、已反量化
+    try:
+        from jpeg_dct import read_jpeg_dct
+        r = read_jpeg_dct(in_path)
+        if r is not None and r.get('comps'):
+            c0 = r['comps'][0]
+            qz = r['qtables'][c0['tq']]
+            ZIG = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
+                   35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+            src_blocks = []
+            for b in c0['blocks']:
+                nat = [0.0] * 64
+                for k in range(64):
+                    nat[ZIG[k]] = b[k] * qz[k]
+                src_blocks.append(np.asarray(nat).reshape(8, 8))
+            if verbose:
+                print(f"DCT 来源: 源 JPEG 系数 ({len(src_blocks)} blocks)")
+    except Exception:
+        src_blocks = None
+
+    # ---- (0) classify_highly_compressed：源图是不是「已经很压了」----
+    min_iq = [_min_iq(yp, q_src), _min_iq(cb, q_chroma), _min_iq(cr, q_chroma)]
+    hc = classify_highly_compressed(min_iq)
+    if verbose:
+        print(f"minIQSymbol = {min_iq}  ->  highly_compressed = {hc}")
+    if hc:
+        print("HIGHLY_COMPRESSED —— 源图已高度压缩，拒绝处理")
+        return None
+
+    # ---- (1) 分 tile（默认 64px），每块单独搜 AQF ----
+    TS = int(tile) if tile and int(tile) > 0 else default_tile_size(w, h)
+    if verbose:
+        print(f"tile size = {TS}")
+    nt_y = (h8 + TS - 1) // TS
+    nt_x = (w8 + TS - 1) // TS
+    aqf_map = np.full((nt_y, nt_x), -1.0)
+    min_aqf = MINAQF_TBL[quality]
+    max_aqf = NEW_AQF[quality] + 30.0
+    start_aqf = NEW_AQF[quality]
+
+    for ty in range(nt_y):
+        for tx in range(nt_x):
+            y0, x0 = ty * TS, tx * TS
+            y1, x1 = min(h8, y0 + TS), min(w8, x0 + TS)
+            orig = yp[y0:y1, x0:x1]
+            if src_blocks is not None:
+                nb_x = w8 // 8
+                by0, bx0 = y0 // 8, x0 // 8
+                bh, bw = (y1 - y0) // 8, (x1 - x0) // 8
+                blocks = [src_blocks[(by0 + dy) * nb_x + (bx0 + dx)]
+                          for dy in range(bh) for dx in range(bw)]
+            else:
+                blocks = _blocks_of(orig, orig.shape[0], orig.shape[1])
+            m, sc, th = _search_region(orig, blocks, q_src, min_aqf, max_aqf, start_aqf,
+                                       tol=TOLERANCE_TBL[quality])
+            aqf_map[ty, tx] = m
+            if verbose:
+                print(f"tile ({ty:2d},{tx:2d})  AQF={m:6.2f} score={sc:.3f} thr={th:.3f}")
+
+    # ---- (2) handle last row/col + smooth ----
+    aqf_map = handle_last_row_col(aqf_map)
+    aqf_map = smooth_aqf(aqf_map, max_aqf)
+
+    # ---- (3) 最终表 = 最大 AQF 那张 (recalc_final)；每 tile 的差用 AQ 表实现 ----
+    max_m = float(aqf_map.max())
+    alpha_max = set_calc_qmat_weight(max_m, min_aqf, max_aqf)
+    q_final = calc_quant_mat(max_m, alpha_max, q_src, STD_LUMA)
+
+    q_tile = {}
+    for ty in range(nt_y):
+        for tx in range(nt_x):
+            a = set_calc_qmat_weight(float(aqf_map[ty, tx]), min_aqf, max_aqf)
+            q_tile[(ty, tx)] = np.asarray(
+                calc_quant_mat(float(aqf_map[ty, tx]), a, q_src, STD_LUMA),
+                dtype=np.float64).reshape(8, 8)
+
+    # ---- (3b) 色度 AQF (recalc_final): AQF_uv = AQF + (maxAQF − AQF)·s ----
+    satM = saturation_proxy(cb, cr)
+    aqf_uv = recalc_chroma_aqf(max_m, max_aqf, satM, lmc=0)
+    alpha_uv = set_calc_qmat_weight(aqf_uv, min_aqf, max_aqf)
+    q_chroma_new = calc_quant_mat(aqf_uv, alpha_uv, q_chroma, STD_CHROMA)
+    if verbose:
+        print(f"satM≈{satM:.3f}  AQF_uv={aqf_uv:.2f}  (luma AQF={max_m:.2f})")
+
+    # ---- (4) 两段量化: e=round(c/Q_final); e!=0 → e=round(c/Q_tile) ----
+    qf = np.asarray(q_final, dtype=np.float64).reshape(8, 8)
+    recon = np.zeros((h8, w8), dtype=np.float64)
+    for ty in range(nt_y):
+        for tx in range(nt_x):
+            y0, x0 = ty * TS, tx * TS
+            y1, x1 = min(h8, y0 + TS), min(w8, x0 + TS)
+            qtv = q_tile[(ty, tx)]
+            for by in range(y0, y1, 8):
+                for bx in range(x0, x1, 8):
+                    if src_blocks is not None:
+                        blk = src_blocks[(by // 8) * (w8 // 8) + (bx // 8)]
+                    else:
+                        blk = fdct(yp[by:by + 8, bx:bx + 8] - 128.0)
+                    e = np.round(blk / qf)
+                    nz = e != 0
+                    e2 = np.round(blk / qtv)
+                    e = np.where(nz, e2, 0)
+                    recon[by:by + 8, bx:bx + 8] = idct(e * qf) + 128.0
+    recon = np.clip(np.round(recon), 0, 255)
+
+    if verbose:
+        print(f"\nmaxAQF = {max_m:.2f}  最终亮度量化表 (自然序):", q_final[:16], "...")
+
+    img.save(out_path, format="JPEG",
+             qtables=[list(q_final), list(q_chroma_new)],
+             subsampling="4:2:0")
+    return aqf_map, q_final
+
+
+def main():
+    ap = argparse.ArgumentParser(description="自适应逐块量化压缩")
+    ap.add_argument("input")
+    ap.add_argument("output")
+    ap.add_argument("--quality", type=int, default=0, choices=(0, 1, 2))
+    ap.add_argument("--tile", type=int, default=0,
+                    help="tile 边长（像素）；0=按图像面积自动（256/128/64/32）")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+    compress_image(args.input, args.output, quality=args.quality,
+                   tile=args.tile, verbose=args.verbose)
+
+
+if __name__ == "__main__":
+    main()
