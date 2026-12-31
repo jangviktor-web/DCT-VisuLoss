@@ -23,10 +23,14 @@ def main():
         # 渐进式 -> None
         pp = os.path.join(d, 'prog.jpg'); img.save(pp, quality=90, progressive=True)
         assert jpeg_dct.read_jpeg_dct(pp) is None
-        # restart marker -> 回退路径
+        # restart marker -> 回退路径；系数必须与无 restart 的同图一致（DC 预测要按 DRI 重置）
         pr = os.path.join(d, 'rst.jpg'); img.save(pr, quality=90, restart_marker_blocks=4)
-        rr = jpeg_dct.read_jpeg_dct(pr)
+        pn = os.path.join(d, 'norst.jpg'); img.save(pn, quality=90)
+        rr = jpeg_dct.read_jpeg_dct(pr); rn = jpeg_dct.read_jpeg_dct(pn)
         assert rr is not None and rr['width'] == 128
+        for cr, cn in zip(rr['comps'], rn['comps']):
+            assert np.array_equal(np.asarray(cr['blocks']), np.asarray(cn['blocks'])), \
+                'restart 文件解出的系数与无 restart 同图不一致'
     print('dct equivalence tests passed')
 
 if __name__ == '__main__':
