@@ -87,8 +87,14 @@ def _tier_params(quality):
     return start, mn, start + 30.0, tol
 AQ_TBL1 = (0.45, 0.32, 0.16)
 
-STP_THRESHOLD = 0.6     # STP 合成 tile 判定门限（synth_penalty 起点）
-STP_AQF_FLOOR = 75.0    # 合成 tile 的 AQF 下限（AQF 越高量化表越细 → 越保守）
+# ---- STP 合成图保护（渐变/平滑合成图）标定参数 ----
+STP_IMG_THRESHOLD = 0.5   # 整图合成判定门限（synth_image_score，1.0 ≈ 明显合成图）
+STP_GRAD_MAX = 4.0        # 平均 |梯度| 上限（照片 2.7~12.9，渐变合成 ~1.0）
+STP_BLKSD_MAX = 2.5       # 8x8 块标准差中位数上限（照片 2.9~16.5，渐变合成 ~0.5）
+STP_ENT_MAX = 7.2         # 亮度熵上限（照片 7.4+，渐变合成 ~6.1）
+STP_FINE_BLEND = 0.93     # 合成图亮度表向源表靠拢的权重（1=纯源表，0=原 AQ 表）
+STP_CHROMA_BLEND = 0.90   # 合成图色度表向源色度表靠拢的权重
+STP_SYNTH_SUBSAMPLING = '4:4:4'   # 合成图色度不降采样（4:2:0 会把渐变打成色带）
 EPS_RATIO = 1e-4        # 比值平滑
 RATIO_THR = 0.02        # gate 的比值门限
 GATE_SCORE = 0.75       # gate 单点得分
@@ -322,43 +328,40 @@ def update_qualthr(thr: float, gate: float) -> float:
     return thr
 
 
-def synth_penalty(x: float) -> float:
-    """ 合成图惩罚 —— x>0.6 时 ((min(x,2)−0.6)/1.4)^2 · 0.2"""
-    if x <= STP_THRESHOLD:
-        return 0.0
-    y = min(x, 2.0)
-    return ((y - STP_THRESHOLD) / (2.0 - STP_THRESHOLD)) ** 2 * 0.2
+def synth_image_score(y: np.ndarray) -> float:
+    """ 整图合成判定（渐变/平滑合成图），纯像素统计，无新依赖。
 
-
-def synth_tile_score(orig: np.ndarray) -> float:
-    """ 合成图特征（tile 级，仅用像素统计）：
-      sharp  = 相邻像素差 ≥60 的占比（锐利单像素边缘 / 文字笔画）
-      extreme= 像素落在 ≤16 或 ≥240 的占比（文字/纯色块的高对比两端）
-      contrast=8x8 块 range>80 的占比（硬边/文字块）
-      flat   = 恒定 run 占比超过 0.92 的超出量（大面积纯色填充）
-    返回 x（0..2+），x>STP_THRESHOLD 判为合成 tile。
-    照片（连续纹理）三项都极低，x 通常 <0.05。
+    四项各归一化到 0..1 后相乘再 ×16（任一项为 0 → 整图判 0）：
+      low_tex = 平均 |梯度| 小          （大面积低纹理）
+      smooth  = 8x8 块标准差中位数小    （平滑梯度，不是相机纹理）
+      flat    = 块标准差<1 的块占比      （大面积平坦块）
+      few     = 亮度熵小                 （颜色种类少）
+    实测：渐变合成样本 ≈1.0；6 张照片全为 0（low_tex 或 smooth 归零）。
     """
-    t = orig.astype(np.float64)
-    if t.shape[0] < 4 or t.shape[1] < 4:
+    t = np.asarray(y, dtype=np.float64)
+    if t.shape[0] < 16 or t.shape[1] < 16:
         return 0.0
-    eqh = (t[:, 1:-1] == t[:, :-2]) & (t[:, 1:-1] == t[:, 2:])
-    eqv = (t[1:-1, :] == t[:-2, :]) & (t[1:-1, :] == t[2:, :])
-    const = 0.5 * (float(eqh.mean()) + float(eqv.mean()))
-    gy = np.abs(np.diff(t, axis=0)).ravel()
-    gx = np.abs(np.diff(t, axis=1)).ravel()
-    g = np.concatenate([gy, gx])
-    sharp = float((g >= 60.0).mean())
-    extreme = float(((t <= 16.0) | (t >= 240.0)).mean())
-    th8, tw8 = t.shape[0] // 8 * 8, t.shape[1] // 8 * 8
-    if th8 and tw8:
-        b = (t[:th8, :tw8].reshape(th8 // 8, 8, tw8 // 8, 8)
-             .transpose(0, 2, 1, 3).reshape(-1, 64))
-        contrast = float(((b.max(axis=1) - b.min(axis=1)) > 80.0).mean())
-    else:
-        contrast = 0.0
-    flat = max(0.0, (const - 0.92) / 0.08)
-    return min(2.0, 3.0 * sharp + 1.5 * extreme + 1.5 * contrast + flat)
+    g = np.concatenate([np.abs(np.diff(t, axis=0)).ravel(),
+                        np.abs(np.diff(t, axis=1)).ravel()])
+    low_tex = 1.0 - min(1.0, float(g.mean()) / STP_GRAD_MAX)
+    h8, w8 = t.shape[0] // 8 * 8, t.shape[1] // 8 * 8
+    b = (t[:h8, :w8].reshape(h8 // 8, 8, w8 // 8, 8)
+         .transpose(0, 2, 1, 3).reshape(-1, 64))
+    sd = b.std(axis=1)
+    smooth = 1.0 - min(1.0, float(np.median(sd)) / STP_BLKSD_MAX)
+    flat = float((sd < 1.0).mean())
+    hist = np.bincount(np.asarray(y).ravel(), minlength=256).astype(np.float64)
+    p = hist[hist > 0] / hist.sum()
+    ent = float(-(p * np.log2(p)).sum())
+    few = 1.0 - min(1.0, ent / STP_ENT_MAX)
+    return 16.0 * low_tex * smooth * flat * few
+
+
+def blend_table(base, src, w: float) -> list:
+    """ 量化表向源表靠拢：q = round((1-w)·base + w·src)，下限 1。"""
+    if w <= 0.0:
+        return list(base)
+    return [max(1, int(round((1.0 - w) * b + w * s))) for b, s in zip(base, src)]
 
 
 # =====================================================================
@@ -584,20 +587,12 @@ def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf, coef_plane=None, or
     return score, gate, a, b, c
 
 
-def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_iter=20,
-                   stp: bool = False):
-    """对一个 tile 跑括号割线搜索（updateAQFsecant2），返回 (aqf, score, thr)。
-
-    stp=True 时先对该 tile 做合成图判定（synthTileClassify），判为合成则把
-    synth_penalty 从每次评分的 score 里扣掉 → 搜索要求更高 AQF（更保守）。
-    """
+def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_iter=20):
+    """对一个 tile 跑括号割线搜索（updateAQFsecant2），返回 (aqf, score, thr)。"""
     blocks = np.asarray(blocks, dtype=np.float64)
     coef_plane = _coef_plane(blocks, orig.shape[0], orig.shape[1])
     orig_means = _block_means_4(orig)  # 与 AQF 无关，搜索前算一次
-    pen = 0.0
-    if stp:
-        pen = synth_penalty(synth_tile_score(orig))
-    if _HAVE_NUMBA and not stp and orig.shape[0] % 8 == 0 and orig.shape[1] % 8 == 0:
+    if _HAVE_NUMBA and orig.shape[0] % 8 == 0 and orig.shape[1] % 8 == 0:
         try:
             return _search_native(
                 np.ascontiguousarray(orig, dtype=np.float64),
@@ -616,9 +611,6 @@ def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_i
     for _ in range(max_iter):
         score, gate, a, b, c = _eval_region(orig, blocks, q_src, s.cur,
                                             min_aqf, max_aqf, coef_plane, orig_means)
-        if pen > 0.0:
-            # 合成 tile 保守惩罚：评分扣掉 synthPenalty → 搜索更早停手（AQF 更高）
-            score = max(0.0, score - pen)
         thr = update_qualthr(thr, gate)
         if score >= thr:
             best = (s.cur, score)
@@ -737,7 +729,7 @@ def compress_image(in_path: str, out_path: str, quality=0,
                    tile: int = 0, verbose: bool = False,
                    subsampling: str = '4:2:0', skip_highly_compressed: bool = True,
                    exif: bytes = None, icc_profile: bytes = None,
-                   stp: bool = False, lpf: bool = False, lpf_strength: float = 1.0):
+                   stp: bool = True, lpf: bool = False, lpf_strength: float = 1.0):
     _im0 = Image.open(in_path)
     # 源量化表必须在 exif_transpose 之前取：exif_transpose 返回的新图不带 quantization
     qt = getattr(_im0, "quantization", None)
@@ -767,6 +759,7 @@ def compress_image(in_path: str, out_path: str, quality=0,
     # ---- DCT 系数来源：优先从源 JPEG 的 Huffman 流读（本引擎做法），否则退回像素重算 ----
     src_blocks = None   # ndarray (N,8,8)，自然序、已反量化
     src_bw = src_bh = None   # 源 JPEG 块网格宽高（MCU 对齐，可能比 nb_x/nb_y 大）
+    src_cb = src_cr = None   # 源色度 DCT 系数（仅源图 4:4:4 时可用）
     try:
         if lpf:
             raise RuntimeError('lpf: 系数改从滤波后像素重算，不读源 DCT')
@@ -785,6 +778,19 @@ def compress_image(in_path: str, out_path: str, quality=0,
             src_bw, src_bh = int(c0.get('bw', (w8 // 8))), int(c0.get('bh', (h8 // 8)))
             if verbose:
                 print(f"DCT 来源: 源 JPEG 系数 ({len(src_blocks)} blocks)")
+            # 源图 4:4:4（三分量 h=v=1）时，色度系数可直接用，免去像素往返损失
+            if len(r['comps']) >= 3 and all(
+                    c.get('h', 2) == 1 and c.get('v', 2) == 1 for c in r['comps'][:3]):
+                pair = []
+                for c in r['comps'][1:3]:
+                    qzc = r['qtables'][c['tq']]
+                    rw = np.asarray(c['blocks'], dtype=np.float32) * np.asarray(qzc, dtype=np.float32)
+                    nt = np.empty_like(rw)
+                    nt[:, ZIG] = rw
+                    pair.append(nt)
+                src_cb, src_cr = pair
+                if verbose:
+                    print(f"DCT 来源: 源色度系数 ({len(src_cb)} blocks, 4:4:4)")
     except Exception:
         src_blocks = None
 
@@ -809,6 +815,13 @@ def compress_image(in_path: str, out_path: str, quality=0,
     aqf_map = np.full((nt_y, nt_x), -1.0)
     start_aqf, min_aqf, max_aqf, tol = _tier_params(quality)
 
+    # ---- (0b) STP 整图合成判定：渐变/平滑合成图才开保护 ----
+    # 非合成图（照片）后面完全走原路径，输出与 stp=False 逐字节一致。
+    synth_score = synth_image_score(y) if stp else 0.0
+    synth_img = synth_score > STP_IMG_THRESHOLD
+    if stp and verbose:
+        print(f"synthImageScore = {synth_score:.3f} (thr={STP_IMG_THRESHOLD}) -> synthetic = {synth_img}")
+
     def _tile_job(ty_tx):
         ty, tx = ty_tx
         y0, x0 = ty * TS, tx * TS
@@ -824,11 +837,8 @@ def compress_image(in_path: str, out_path: str, quality=0,
         else:
             blocks = _blocks_of(orig, orig.shape[0], orig.shape[1])
         m, sc, th = _search_region(orig, blocks, q_src, min_aqf, max_aqf, start_aqf,
-                                   tol=tol, stp=stp)
-        x = synth_tile_score(orig) if stp else 0.0
-        if stp and x > STP_THRESHOLD and verbose:
-            print(f"synthTileClassify() STP used. synthPenalty={synth_penalty(x):.4f} x={x:.3f}")
-        return ty, tx, m, sc, th, x
+                                   tol=tol)
+        return ty, tx, m, sc, th
 
     jobs = [(ty, tx) for ty in range(nt_y) for tx in range(nt_x)]
     # tile 间相互独立：多核并行搜索，结果按坐标回收，语义与串行一致
@@ -839,10 +849,8 @@ def compress_image(in_path: str, out_path: str, quality=0,
             results = list(ex.map(_tile_job, jobs))
     else:
         results = [_tile_job(j) for j in jobs]
-    x_map = np.zeros((nt_y, nt_x))
-    for ty, tx, m, sc, th, x in results:
+    for ty, tx, m, sc, th in results:
         aqf_map[ty, tx] = m
-        x_map[ty, tx] = x
         if verbose:
             print(f"tile ({ty:2d},{tx:2d})  AQF={m:6.2f} score={sc:.3f} thr={th:.3f}")
 
@@ -850,20 +858,27 @@ def compress_image(in_path: str, out_path: str, quality=0,
     aqf_map = handle_last_row_col(aqf_map)
     # 平滑下限用图内最大 AQF（不是搜索上限），与参考实现一致
     aqf_map = smooth_aqf(aqf_map, float(aqf_map.max()))
-    if stp:  # 合成 tile 抬到 AQF 下限（量化表更细，锐边不振铃）
-        aqf_map = np.where(x_map > STP_THRESHOLD,
-                           np.maximum(aqf_map, STP_AQF_FLOOR), aqf_map)
 
     # ---- (3) 最终表 = 最大 AQF 那张 (recalc_final)；每 tile 的差用 AQ 表实现 ----
     max_m = float(aqf_map.max())
     alpha_max = set_calc_qmat_weight(max_m, min_aqf, max_aqf)
     q_final = calc_quant_mat(max_m, alpha_max, q_src, STD_LUMA)
 
+    # ---- (3a) STP 合成图保护：量化表向源表靠拢（更细）----
+    # q_final 必须是全图最细的那张（写入时靠它承载逐 tile 精度），所以取逐元素 min。
+    q_fine = blend_table(q_final, q_src, STP_FINE_BLEND) if synth_img else None
+    if synth_img:
+        q_final = [min(a, b) for a, b in zip(q_final, q_fine)]
+        if verbose:
+            print(f"STP 合成图保护：blend={STP_FINE_BLEND} 亮度表 {q_final[:8]} ...")
+
     # ---- (3b) 色度 AQF (recalc_final): AQF_uv = AQF + (maxAQF − AQF)·s ----
     satM = saturation_proxy(cb, cr)
     aqf_uv = recalc_chroma_aqf(max_m, max_aqf, satM, lmc=0)
     alpha_uv = set_calc_qmat_weight(aqf_uv, min_aqf, max_aqf)
     q_chroma_new = calc_quant_mat(aqf_uv, alpha_uv, q_chroma, STD_CHROMA)
+    if synth_img:
+        q_chroma_new = blend_table(q_chroma_new, q_chroma, STP_CHROMA_BLEND)
     if verbose:
         print(f"satM≈{satM:.3f}  AQF_uv={aqf_uv:.2f}  (luma AQF={max_m:.2f})")
 
@@ -891,8 +906,10 @@ def compress_image(in_path: str, out_path: str, quality=0,
             by1 = min(nb_y, (ty + 1) * TS // 8) if ty + 1 < nt_y else nb_y
             bx1 = min(nb_x, (tx + 1) * TS // 8) if tx + 1 < nt_x else nb_x
             alpha_t = set_calc_qmat_weight(float(aqf_map[ty, tx]), min_aqf, max_aqf)
-            q_tile = np.asarray(calc_quant_mat(float(aqf_map[ty, tx]), alpha_t,
-                                               q_src, STD_LUMA), dtype=np.float64).reshape(8, 8)
+            q_tile = np.asarray(
+                q_fine if synth_img else
+                calc_quant_mat(float(aqf_map[ty, tx]), alpha_t, q_src, STD_LUMA),
+                dtype=np.float64).reshape(8, 8)
             tile_coef = np.asarray(y_coef[by0:by1, bx0:bx1], dtype=np.float64)
             qv = np.round(np.round(tile_coef / q_tile) * q_tile / qf)
             idx = (np.arange(by0, by1)[:, None] * nb_x + np.arange(bx0, bx1)[None, :]).ravel()
@@ -905,20 +922,32 @@ def compress_image(in_path: str, out_path: str, quality=0,
             print(f"ds_profile(auto): hf_cb={ds_stats['hf_cb']:.2f} hf_cr={ds_stats['hf_cr']:.2f} "
                   f"satM={ds_stats['satM']:.3f} score={ds_stats['score']:.2f} "
                   f"(thr={ds_stats['threshold']}) -> {subsampling}")
+    if synth_img and subsampling != STP_SYNTH_SUBSAMPLING:
+        subsampling = STP_SYNTH_SUBSAMPLING
+        if verbose:
+            print(f"STP 合成图保护：色度下采样强制 {subsampling}")
 
-    def chroma_blocks(plane):
-        if subsampling == '4:4:4':
-            ph, pw = h8, w8
-            p = np.pad(plane, ((0, ph - h), (0, pw - w)), mode='edge')
-        else:
-            ph, pw = (h8 + 15) // 16 * 8, (w8 + 15) // 16 * 8
-            p = np.pad(plane, ((0, ph * 2 - h), (0, pw * 2 - w)), mode='edge')
-            p = p.reshape(ph, 2, pw, 2).mean(axis=(1, 3))
-        coef = _blocks_of(p, ph, pw)
+    def chroma_blocks(plane, src_c=None):
+        # src_c: 源色度 DCT 系数（N,64，已反量化）。仅合成图保护且源图 4:4:4 时传入。
         qc = np.asarray(q_chroma_new, dtype=np.float64).reshape(8, 8)
+        if src_c is not None:
+            coef = np.asarray(src_c, dtype=np.float64).reshape(-1, 8, 8)
+        else:
+            if subsampling == '4:4:4':
+                ph, pw = h8, w8
+                p = np.pad(plane, ((0, ph - h), (0, pw - w)), mode='edge')
+            else:
+                ph, pw = (h8 + 15) // 16 * 8, (w8 + 15) // 16 * 8
+                p = np.pad(plane, ((0, ph * 2 - h), (0, pw * 2 - w)), mode='edge')
+                p = p.reshape(ph, 2, pw, 2).mean(axis=(1, 3))
+            coef = _blocks_of(p, ph, pw)
         return np.round(coef / qc).reshape(-1, 64)[:, ZZ].astype(np.int32)
 
-    write_jpeg(out_path, w, h, y_blocks, chroma_blocks(cb), chroma_blocks(cr),
+    _scb = src_cb if (synth_img and src_cb is not None and subsampling == '4:4:4') else None
+    _scr = src_cr if (synth_img and src_cr is not None and subsampling == '4:4:4') else None
+    if _scb is not None and len(_scb) < (h8 // 8) * (w8 // 8):
+        _scb = _scr = None
+    write_jpeg(out_path, w, h, y_blocks, chroma_blocks(cb, _scb), chroma_blocks(cr, _scr),
                q_final, q_chroma_new, subsampling=subsampling,
                exif=exif, icc_profile=icc_profile, comment=_OWN_MARKER)
     return aqf_map, q_final
@@ -933,8 +962,8 @@ def main():
     ap.add_argument("--tile", type=int, default=0,
                     help="tile 边长（像素）；0=按图像面积自动（256/128/64/32）")
     ap.add_argument("-v", "--verbose", action="store_true")
-    ap.add_argument("--stp", action="store_true",
-                    help="开启合成图保守判定（默认关闭）")
+    ap.add_argument("--no-stp", dest="stp", action="store_false",
+                    help="关闭合成图保守判定（默认开启；照片类图像自动不触发）")
     ap.add_argument("--lpf", action="store_true",
                     help="FDCT 前对亮度平面做 [1,2,1]/4 低通（默认关闭）")
     ap.add_argument("--lpf-strength", type=float, default=1.0,
