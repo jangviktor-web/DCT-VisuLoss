@@ -13,12 +13,14 @@
         "width": 1080,
         "height": 760,
         "minWidth": 720,
-        "minHeight": 540
+        "minHeight": 540,
+        "decorations": false
       }
     ],
     "security": {
       "csp": null
-    }
+    },
+    "withGlobalTauri": true
   },
   "bundle": {
     "active": true,
