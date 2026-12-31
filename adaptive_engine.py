@@ -17,13 +17,16 @@ import argparse
 import math
 import sys
 
+import os
+
 import numpy as np
 
 try:
-    from native_kernels import HAVE_NUMBA as _HAVE_NUMBA, eval_region_native as _eval_native
+    from native_kernels import HAVE_NUMBA as _HAVE_NUMBA, eval_region_native as _eval_native, search_region_native as _search_native
 except Exception:
     _HAVE_NUMBA = False
     _eval_native = None
+    _search_native = None
 _M8_CONTIG = None
 from PIL import Image, ImageOps
 
@@ -498,12 +501,25 @@ def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf, coef_plane=None, or
 
 def _search_region(orig, blocks, q_src, min_aqf, max_aqf, start, tol=0.05, max_iter=20):
     """对一个 tile 跑括号割线搜索（updateAQFsecant2），返回 (aqf, score, thr)。"""
-    thr = 0.0
-    s = MqfSearch(min_aqf, max_aqf, start)
-    best = None
     blocks = np.asarray(blocks, dtype=np.float64)
     coef_plane = _coef_plane(blocks, orig.shape[0], orig.shape[1])
     orig_means = _block_means_4(orig)  # 与 AQF 无关，搜索前算一次
+    if _HAVE_NUMBA and orig.shape[0] % 8 == 0 and orig.shape[1] % 8 == 0:
+        try:
+            return _search_native(
+                np.ascontiguousarray(orig, dtype=np.float64),
+                np.ascontiguousarray(blocks, dtype=np.float64).reshape(-1, 8, 8),
+                np.asarray(q_src, dtype=np.float64),
+                np.asarray(STD_LUMA, dtype=np.float64),
+                float(min_aqf), float(max_aqf), float(start), float(tol),
+                np.ascontiguousarray(coef_plane, dtype=np.int64),
+                np.ascontiguousarray(orig_means, dtype=np.float64),
+                _M8_CONTIG)
+        except Exception:
+            pass
+    thr = 0.0
+    s = MqfSearch(min_aqf, max_aqf, start)
+    best = None
     for _ in range(max_iter):
         score, gate, a, b, c = _eval_region(orig, blocks, q_src, s.cur,
                                             min_aqf, max_aqf, coef_plane, orig_means)
@@ -617,24 +633,36 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     max_aqf = NEW_AQF[quality] + 30.0
     start_aqf = NEW_AQF[quality]
 
-    for ty in range(nt_y):
-        for tx in range(nt_x):
-            y0, x0 = ty * TS, tx * TS
-            y1, x1 = min(h8, y0 + TS), min(w8, x0 + TS)
-            orig = yp[y0:y1, x0:x1]
-            if src_blocks is not None:
-                nb_x = w8 // 8
-                by0, bx0 = y0 // 8, x0 // 8
-                bh, bw = (y1 - y0) // 8, (x1 - x0) // 8
-                blocks = [src_blocks[(by0 + dy) * nb_x + (bx0 + dx)]
-                          for dy in range(bh) for dx in range(bw)]
-            else:
-                blocks = _blocks_of(orig, orig.shape[0], orig.shape[1])
-            m, sc, th = _search_region(orig, blocks, q_src, min_aqf, max_aqf, start_aqf,
-                                       tol=TOLERANCE_TBL[quality])
-            aqf_map[ty, tx] = m
-            if verbose:
-                print(f"tile ({ty:2d},{tx:2d})  AQF={m:6.2f} score={sc:.3f} thr={th:.3f}")
+    def _tile_job(ty_tx):
+        ty, tx = ty_tx
+        y0, x0 = ty * TS, tx * TS
+        y1, x1 = min(h8, y0 + TS), min(w8, x0 + TS)
+        orig = yp[y0:y1, x0:x1]
+        if src_blocks is not None:
+            nb_x = w8 // 8
+            by0, bx0 = y0 // 8, x0 // 8
+            bh, bw = (y1 - y0) // 8, (x1 - x0) // 8
+            blocks = [src_blocks[(by0 + dy) * nb_x + (bx0 + dx)]
+                      for dy in range(bh) for dx in range(bw)]
+        else:
+            blocks = _blocks_of(orig, orig.shape[0], orig.shape[1])
+        m, sc, th = _search_region(orig, blocks, q_src, min_aqf, max_aqf, start_aqf,
+                                   tol=TOLERANCE_TBL[quality])
+        return ty, tx, m, sc, th
+
+    jobs = [(ty, tx) for ty in range(nt_y) for tx in range(nt_x)]
+    # tile 间相互独立：多核并行搜索，结果按坐标回收，语义与串行一致
+    workers = min(len(jobs), os.cpu_count() or 1)
+    if workers > 1 and len(jobs) >= 4:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_tile_job, jobs))
+    else:
+        results = [_tile_job(j) for j in jobs]
+    for ty, tx, m, sc, th in results:
+        aqf_map[ty, tx] = m
+        if verbose:
+            print(f"tile ({ty:2d},{tx:2d})  AQF={m:6.2f} score={sc:.3f} thr={th:.3f}")
 
     # ---- (2) handle last row/col + smooth ----
     aqf_map = handle_last_row_col(aqf_map)
