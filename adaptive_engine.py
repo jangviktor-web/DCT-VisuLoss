@@ -614,7 +614,8 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
 
     # ---- (2) handle last row/col + smooth ----
     aqf_map = handle_last_row_col(aqf_map)
-    aqf_map = smooth_aqf(aqf_map, max_aqf)
+    # 平滑下限用图内最大 AQF（不是搜索上限），与参考实现一致
+    aqf_map = smooth_aqf(aqf_map, float(aqf_map.max()))
 
     # ---- (3) 最终表 = 最大 AQF 那张 (recalc_final)；每 tile 的差用 AQ 表实现 ----
     max_m = float(aqf_map.max())
@@ -633,14 +634,45 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     if verbose:
         print(f"\nmaxAQF = {max_m:.2f}  最终亮度量化表 (自然序):", q_final[:16], "...")
 
-    save_kw = {}
-    if exif:
-        save_kw['exif'] = exif
-    if icc_profile:
-        save_kw['icc_profile'] = icc_profile
-    src.convert("RGB").save(out_path, format="JPEG",
-             qtables=[list(q_final), list(q_chroma_new)],
-             subsampling=subsampling, **save_kw)
+    # ---- (4) 真逐块写入：每 tile 按自己的量化表量化，再缩放进最细表 ----
+    # 文件只写 q_final 一张表；系数 = round(round(coef/q_tile)*q_tile/q_final)，
+    # 解码乘回 q_final 即该 tile 自己的量化精度，逐块差异真实进文件。
+    from jpeg_writer import write_jpeg, ZIGZAG as ZZ
+    nb_x, nb_y = w8 // 8, h8 // 8
+    if src_blocks is not None and len(src_blocks) >= nb_x * nb_y:
+        y_coef = np.asarray(src_blocks[:nb_x * nb_y], dtype=np.float64).reshape(nb_y, nb_x, 8, 8)
+    else:
+        y_pad = np.pad(y, ((0, h8 - h), (0, w8 - w)), mode='edge')
+        y_coef = _blocks_of(y_pad, h8, w8).reshape(nb_y, nb_x, 8, 8)
+    qf = np.asarray(q_final, dtype=np.float64).reshape(8, 8)
+    y_q = np.zeros_like(y_coef)
+    for ty in range(nt_y):
+        for tx in range(nt_x):
+            by0, bx0 = ty * TS // 8, tx * TS // 8
+            by1 = min(nb_y, (ty + 1) * TS // 8) if ty + 1 < nt_y else nb_y
+            bx1 = min(nb_x, (tx + 1) * TS // 8) if tx + 1 < nt_x else nb_x
+            alpha_t = set_calc_qmat_weight(float(aqf_map[ty, tx]), min_aqf, max_aqf)
+            q_tile = np.asarray(calc_quant_mat(float(aqf_map[ty, tx]), alpha_t,
+                                               q_src, STD_LUMA), dtype=np.float64).reshape(8, 8)
+            tile_coef = y_coef[by0:by1, bx0:bx1]
+            y_q[by0:by1, bx0:bx1] = np.round(np.round(tile_coef / q_tile) * q_tile / qf)
+    y_blocks = y_q.reshape(-1, 64)[:, ZZ].astype(np.int64)
+
+    def chroma_blocks(plane):
+        if subsampling == '4:4:4':
+            ph, pw = h8, w8
+            p = np.pad(plane, ((0, ph - h), (0, pw - w)), mode='edge')
+        else:
+            ph, pw = (h8 + 15) // 16 * 8, (w8 + 15) // 16 * 8
+            p = np.pad(plane, ((0, ph * 2 - h), (0, pw * 2 - w)), mode='edge')
+            p = p.reshape(ph, 2, pw, 2).mean(axis=(1, 3))
+        coef = _blocks_of(p, ph, pw)
+        qc = np.asarray(q_chroma_new, dtype=np.float64).reshape(8, 8)
+        return np.round(coef / qc).reshape(-1, 64)[:, ZZ].astype(np.int64)
+
+    write_jpeg(out_path, w, h, y_blocks, chroma_blocks(cb), chroma_blocks(cr),
+               q_final, q_chroma_new, subsampling=subsampling,
+               exif=exif, icc_profile=icc_profile)
     return aqf_map, q_final
 
 
