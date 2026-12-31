@@ -217,12 +217,14 @@ class DCTCompressor:
                      optimize=True, progressive=True)
 
         compressed_size = os.path.getsize(output_path)
+        kept_original = False
         if compressed_size >= original_size and \
                 os.path.abspath(output_path) != os.path.abspath(input_path):
             # 压完反而更大：保留原图副本，不做无用功
             import shutil
             shutil.copyfile(input_path, output_path)
             compressed_size = original_size
+            kept_original = True
         ratio = original_size / compressed_size if compressed_size > 0 else float('inf')
 
         # 计算PSNR (峰值信噪比)
@@ -245,7 +247,8 @@ class DCTCompressor:
             'psnr': psnr,
             'quality': quality,
             'mode': mode,
-            'skipped': False,
+            'skipped': kept_original,
+            'note': '压完不比原图小，保留原图' if kept_original else '',
             'dimensions': f'{w}x{h}',
             'lum_quant_avg': float(np.mean(lum_q)),
             'chrom_quant_max': int(np.max(chrom_q)),
@@ -280,12 +283,18 @@ class DCTCompressor:
 
         aqf_map, _q_final = result
         compressed_size = os.path.getsize(output_path)
-        if compressed_size >= original_size:
+        kept_original = compressed_size >= original_size
+        if kept_original:
             shutil.copyfile(input_path, output_path)
             compressed_size = original_size
 
-        img_in = np.array(ImageOps.exif_transpose(
-            Image.open(input_path)).convert('RGB'), dtype=float)
+        ref = ImageOps.exif_transpose(Image.open(input_path))
+        if ref.mode in ('RGBA', 'LA', 'P'):
+            rgba = ref.convert('RGBA')
+            bg = Image.new('RGB', rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            ref = bg
+        img_in = np.array(ref.convert('RGB'), dtype=float)
         img_out = np.array(Image.open(output_path).convert('RGB'), dtype=float)
         mh = min(img_in.shape[0], img_out.shape[0])
         mw = min(img_in.shape[1], img_out.shape[1])
@@ -299,7 +308,8 @@ class DCTCompressor:
             'ratio': original_size / compressed_size if compressed_size else float('inf'),
             'reduction_pct': (1 - compressed_size / original_size) * 100,
             'psnr': psnr, 'quality': None, 'mode': 'smart',
-            'skipped': False, 'dimensions': f'{w}x{h}',
+            'skipped': kept_original, 'dimensions': f'{w}x{h}',
+            'note': '压完不比原图小，保留原图' if kept_original else '',
             'aqf_map': aqf_map,
             'aqf_max': float(aqf_map.max()),
             'aqf_mean': float(aqf_map.mean()),
@@ -379,7 +389,7 @@ class DCTCompressor:
 class DCTCompressorApp:
     """DCT感知压缩器图形界面"""
 
-    VERSION = "2.0.0"
+    VERSION = "2.0.1"
 
     def __init__(self):
         self.root = tk.Tk()
@@ -729,25 +739,20 @@ DCT视觉无损图像压缩工具
 5. Huffman 熵编码
    进一步无损压缩量化后的数据
 
-为什么001.jpg比yuan.jpg小一半以上?
+智能模式 (v2 新增, 默认)
 -----------------------------------
-两张图都是JPEG, 但量化表不同:
-
-  yuan.jpg:  量化均值=3.5  → 保留所有频率  → 402KB
-  001.jpg:  量化均值=17.1 → 优化丢弃高频 → 180KB
-
-视觉差异: 平均像素差仅0.6/255 (人眼完全无法分辨!)
-压缩率提升: 从19.8x 提升到 44.2x
-
-这就是 DCT + 感知量化 的威力!
+不再全图用同一个质量: 把照片切成小块逐块打分
+(块PSNR / 块边界跳变 / 亮度均值比),
+搜索刚好看不出损失的最强量化。
+纹理区压得狠, 天空、肤色等平坦区自动保守;
+已经高度压缩的图会自动跳过, 不越压越糊。
 
 使用方法
 --------
 1. 选择图片文件或文件夹
-2. 调整压缩质量滑块 (越低文件越小)
-3. 勾选"感知优化量化"获得最佳效果
-4. 点击"开始压缩"
-5. 查看压缩结果和节省空间
+2. 智能模式选档位 (均衡/强力/极致), 或切到质量模式拉滑杆
+3. 点击"开始压缩"
+4. 查看压缩结果和节省空间
 
 """.strip()
 
@@ -767,7 +772,9 @@ DCT视觉无损图像压缩工具
             ]
         )
         if files:
-            self.file_paths.extend(files)
+            for f in files:
+                if f not in self.file_paths:
+                    self.file_paths.append(f)
             self._update_file_list()
 
     def _select_folder(self):
@@ -839,15 +846,19 @@ DCT视觉无损图像压缩工具
 
         total_orig = sum(os.path.getsize(f) for f in self.file_paths)
 
-        # 估算: 基于JPEG大小与质量的经验公式
-        if q < 50:
-            est_ratio = 5000 / q
+        if self.mode_var.get() == 'smart':
+            est_ratio = {0: 3.0, 1: 4.0, 2: 5.5}[self.tier_var.get()]
         else:
-            est_ratio = (100 - q) / 50
-
-        # 感知优化可以额外减少10-20%
-        if use_perc:
-            est_ratio *= 1.15
+            # 经验曲线: 质量 -> 大致压缩倍数 (粗估, 实际取决于图片内容)
+            points = [(20, 9.0), (40, 6.0), (60, 4.0), (75, 2.8),
+                      (85, 2.0), (92, 1.5), (100, 1.1)]
+            est_ratio = points[-1][1]
+            for (q0, r0), (q1, r1) in zip(points, points[1:]):
+                if q0 <= q <= q1:
+                    est_ratio = r0 + (r1 - r0) * (q - q0) / (q1 - q0)
+                    break
+            if use_perc:
+                est_ratio *= 1.1
 
         est_compressed = total_orig / est_ratio
         savings = (1 - est_compressed / total_orig) * 100
@@ -902,6 +913,8 @@ DCT视觉无损图像压缩工具
         total_compressed = 0
 
         start_time = time.time()
+        results = []
+        used_outputs = set()
 
         for i, path in enumerate(self.file_paths):
             try:
@@ -912,6 +925,13 @@ DCT视觉无损图像压缩工具
                 else:
                     out_path = str(Path(path).parent / (Path(path).stem + '_compressed.jpg'))
 
+                # 同名文件防覆盖: a/photo.jpg 与 b/photo.jpg 输出到同一目录时加后缀
+                base_out, n = out_path, 2
+                while out_path in used_outputs:
+                    out_path = base_out[:-4] + f'_{n}.jpg'
+                    n += 1
+                used_outputs.add(out_path)
+
                 # 执行压缩
                 result = self.compressor.compress_image(
                     path, out_path, quality, use_perc,
@@ -919,6 +939,7 @@ DCT视觉无损图像压缩工具
 
                 total_original += result['original_size']
                 total_compressed += result['compressed_size']
+                results.append(result)
 
                 # 更新进度
                 progress = (i + 1) / total * 100
@@ -930,7 +951,7 @@ DCT视觉无损图像压缩工具
 
         elapsed = time.time() - start_time
         self.root.after(0, self._compression_done, total_original,
-                       total_compressed, elapsed)
+                       total_compressed, elapsed, results)
 
     def _update_progress(self, progress, current, total, result):
         """更新进度"""
@@ -942,7 +963,8 @@ DCT视觉无损图像压缩工具
         else:
             self.status_label.config(text=f"错误: {result.get('error', '未知错误')}")
 
-    def _compression_done(self, total_original, total_compressed, elapsed):
+    def _compression_done(self, total_original, total_compressed, elapsed,
+                          results=None):
         """压缩完成"""
         self.is_processing = False
         self.compress_btn.config(state='normal')
@@ -984,19 +1006,9 @@ DCT视觉无损图像压缩工具
         # 详细信息
         self.result_text.insert(tk.END, "逐文件结果:\n\n", 'subtitle')
 
-        for path in self.file_paths:
+        for result in (results or []):
             try:
-                if self.output_dir:
-                    out_name = Path(path).stem + '_compressed.jpg'
-                    out_path = os.path.join(self.output_dir, out_name)
-                else:
-                    out_path = str(Path(path).parent / (Path(path).stem + '_compressed.jpg'))
-
-                result = self.compressor.compress_image(
-                    path, out_path, self.quality_var.get(), self.perceptual_var.get()
-                )
-
-                name = os.path.basename(path)
+                name = os.path.basename(result['input'])
                 self.result_text.insert(tk.END, f"  {name}\n", 'info')
                 self.result_text.insert(tk.END,
                     f"    原始: {self._format_size(result['original_size'])}  →  "
