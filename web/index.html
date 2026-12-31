@@ -457,8 +457,49 @@ function extractExif(buf){
   }
   return null;
 }
+function exifOrientation(buf){
+  // 取 APP1 EXIF 里的 Orientation（0x0112），无 EXIF 时为 1
+  const ex=extractExif(buf);
+  if (!ex || ex.length<18) return 1;
+  const t=ex.subarray(10), le=t[0]===0x49;
+  const u16=o=>le?(t[o]|(t[o+1]<<8)):((t[o]<<8)|t[o+1]);
+  const u32=o=>le?((t[o]|(t[o+1]<<8)|(t[o+2]<<16)|(t[o+3]<<24))>>>0)
+                 :(((t[o]<<24)|(t[o+1]<<16)|(t[o+2]<<8)|t[o+3])>>>0);
+  const ifd=u32(4);
+  if (ifd+2>t.length) return 1;
+  const n=u16(ifd);
+  for (let i=0;i<n;i++){
+    const e=ifd+2+i*12;
+    if (e+10>t.length) break;
+    if (u16(e)===0x0112) return u16(e+8)||1;
+  }
+  return 1;
+}
+function resetExifOrientation(exif){
+  // 像素已由 createImageBitmap 按 EXIF 摆正，输出必须把 Orientation 归 1，否则看图器会二次旋转
+  if (!exif || exif.length < 18) return exif;
+  if (!(exif[4]===0x45&&exif[5]===0x78&&exif[6]===0x69&&exif[7]===0x66)) return exif;
+  const t=exif.subarray(10);              // TIFF header
+  const le=t[0]===0x49;
+  const u16=o=>le?(t[o]|(t[o+1]<<8)):((t[o]<<8)|t[o+1]);
+  const u32=o=>le?((t[o]|(t[o+1]<<8)|(t[o+2]<<16)|(t[o+3]<<24))>>>0)
+                 :(((t[o]<<24)|(t[o+1]<<16)|(t[o+2]<<8)|t[o+3])>>>0);
+  const ifd=u32(4);
+  if (ifd+2>t.length) return exif;
+  const n=u16(ifd);
+  for (let i=0;i<n;i++){
+    const e=ifd+2+i*12;
+    if (e+10>t.length) break;
+    if (u16(e)===0x0112){                 // SHORT, count 1 → 值在 e+8
+      if (le){ t[e+8]=1; t[e+9]=0; } else { t[e+8]=0; t[e+9]=1; }
+      break;
+    }
+  }
+  return exif;
+}
 function injectExif(bytes,exif){
   if (!exif||bytes[0]!==0xFF||bytes[1]!==0xD8) return bytes;
+  exif=resetExifOrientation(exif);
   const out=new Uint8Array(bytes.length+exif.length);
   out.set(bytes.subarray(0,2),0); out.set(exif,2); out.set(bytes.subarray(2),2+exif.length);
   return out;
@@ -528,7 +569,10 @@ async function compressOne(item,onProgress){
       cr[i]=0.5*r-0.418688*g-0.081312*b+128;
     }
     // 未缩放时才可用源 DCT 系数
-    const dct=(isJpeg&&scale===1&&typeof readJpegDct==='function')?readJpegDct(buf):null;
+    // 未缩放且源图方向为 1 时才可用源 DCT 系数：EXIF 旋转过的图，
+    // canvas 像素已摆正而源系数还是原方向，网格对不上（同桌面版口径）
+    const upright=!isJpeg||exifOrientation(buf)===1;
+    const dct=(isJpeg&&scale===1&&upright&&typeof readJpegDct==='function')?readJpegDct(buf):null;
     const qtab=(isJpeg&&!dct&&typeof readJpegQtables==='function')?readJpegQtables(buf):null;
     const payload={
       width:w,height:h,y:y.buffer,cb:cb.buffer,cr:cr.buffer,
