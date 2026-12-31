@@ -577,6 +577,39 @@ def recalc_chroma_aqf(aqf: float, max_aqf: float, satM: float, lmc: int) -> floa
     return aqf + (max_aqf - aqf) * s
 
 
+_OWN_MARKER = b"Optimized by DCT-VisuLoss"
+# 已知优化工具的 COM 标记指纹（只存哈希，源码不出现对方品牌字样）
+_KNOWN_MARKER_SHA256 = {"387906948796345a985a1cbb0900870f288a37346a1ce9acf09287b0d7f266ac"}
+
+def _has_optimized_marker(path) -> bool:
+    """扫 JPEG 头部 COM 段：自有标记或已知优化工具标记命中即已优化。"""
+    import hashlib
+    try:
+        with open(path, 'rb') as f:
+            data = f.read(262144)
+    except Exception:
+        return False
+    if not data.startswith(b'\xff\xd8'):
+        return False
+    i = 2
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            break
+        marker = data[i + 1]
+        if marker == 0xDA:  # SOS，头部结束
+            break
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        seglen = (data[i + 2] << 8) | data[i + 3]
+        if marker == 0xFE:  # COM
+            seg = data[i + 4:i + 2 + seglen]
+            if seg == _OWN_MARKER or hashlib.sha256(seg).hexdigest() in _KNOWN_MARKER_SHA256:
+                return True
+        i += 2 + seglen
+    return False
+
+
 def compress_image(in_path: str, out_path: str, quality: int = 0,
                    tile: int = 0, verbose: bool = False,
                    subsampling: str = '4:2:0', skip_highly_compressed: bool = True,
@@ -628,6 +661,9 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     hc = classify_highly_compressed(min_iq)
     if verbose:
         print(f"minIQSymbol = {min_iq}  ->  highly_compressed = {hc}")
+    if skip_highly_compressed and _has_optimized_marker(in_path):
+        print("ALREADY_OPTIMIZED —— 检出优化标记，跳过")
+        return None
     if hc and skip_highly_compressed:
         print("HIGHLY_COMPRESSED —— 源图已高度压缩，拒绝处理")
         return None
@@ -736,7 +772,7 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
 
     write_jpeg(out_path, w, h, y_blocks, chroma_blocks(cb), chroma_blocks(cr),
                q_final, q_chroma_new, subsampling=subsampling,
-               exif=exif, icc_profile=icc_profile)
+               exif=exif, icc_profile=icc_profile, comment=_OWN_MARKER)
     return aqf_map, q_final
 
 
