@@ -198,9 +198,9 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
     try:
         from native_kernels import HAVE_NUMBA, writer_freq_native, writer_encode_native
         if HAVE_NUMBA:
-            yb = np.asarray(y_blocks, dtype=np.int64).reshape(-1, 64)
-            cbb = np.asarray(cb_blocks, dtype=np.int64).reshape(-1, 64)
-            crb = np.asarray(cr_blocks, dtype=np.int64).reshape(-1, 64)
+            yb = np.asarray(y_blocks, dtype=np.int32).reshape(-1, 64)
+            cbb = np.asarray(cb_blocks, dtype=np.int32).reshape(-1, 64)
+            crb = np.asarray(cr_blocks, dtype=np.int32).reshape(-1, 64)
             my, mx = np.mgrid[0:mcu_y, 0:mcu_x]
             if sub420:
                 y_idx = []
@@ -211,7 +211,7 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
                         y_idx.append((by * y_bw + bx).ravel())
                 c_idx = (my * c_bw + mx).ravel()
                 per = 6
-                seq_blocks = np.empty((mcu_x * mcu_y * per, 64), dtype=np.int64)
+                seq_blocks = np.empty((mcu_x * mcu_y * per, 64), dtype=np.int32)
                 seq_comp = np.empty(mcu_x * mcu_y * per, dtype=np.int64)
                 for j in range(4):
                     seq_blocks[j::per] = yb[y_idx[j]]
@@ -222,7 +222,7 @@ def write_jpeg(path, w, h, y_blocks, cb_blocks, cr_blocks,
                 seq_comp[5::per] = 2
             else:
                 idx = (my * y_bw + mx).ravel()
-                seq_blocks = np.empty((len(idx) * 3, 64), dtype=np.int64)
+                seq_blocks = np.empty((len(idx) * 3, 64), dtype=np.int32)
                 seq_comp = np.empty(len(idx) * 3, dtype=np.int64)
                 seq_blocks[0::3] = yb[idx]
                 seq_comp[0::3] = 0
