@@ -520,6 +520,11 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
                    tile: int = 0, verbose: bool = False):
     src = ImageOps.exif_transpose(Image.open(in_path))
     src.load()
+    if src.mode in ("RGBA", "LA", "P"):
+        rgba = src.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        src = bg
     img = src.convert("YCbCr")
     y_img, cb_img, cr_img = img.split()
     y = np.asarray(y_img).astype(np.float64)
@@ -644,7 +649,7 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     if verbose:
         print(f"\nmaxAQF = {max_m:.2f}  最终亮度量化表 (自然序):", q_final[:16], "...")
 
-    img.save(out_path, format="JPEG",
+    src.convert("RGB").save(out_path, format="JPEG",
              qtables=[list(q_final), list(q_chroma_new)],
              subsampling="4:2:0")
     return aqf_map, q_final
