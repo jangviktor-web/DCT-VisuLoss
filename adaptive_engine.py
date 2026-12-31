@@ -593,7 +593,7 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
     q_chroma = list(qt[1]) if (qt and 1 in qt) else list(STD_CHROMA)
 
     # ---- DCT 系数来源：优先从源 JPEG 的 Huffman 流读（本引擎做法），否则退回像素重算 ----
-    src_blocks = None   # list[8x8 ndarray]，自然序、已反量化
+    src_blocks = None   # ndarray (N,8,8)，自然序、已反量化
     try:
         from jpeg_dct import read_jpeg_dct
         r = read_jpeg_dct(in_path)
@@ -602,12 +602,11 @@ def compress_image(in_path: str, out_path: str, quality: int = 0,
             qz = r['qtables'][c0['tq']]
             ZIG = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
                    35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
-            src_blocks = []
-            for b in c0['blocks']:
-                nat = [0.0] * 64
-                for k in range(64):
-                    nat[ZIG[k]] = b[k] * qz[k]
-                src_blocks.append(np.asarray(nat).reshape(8, 8))
+            # 向量化反量化+去 zigzag，单 ndarray 存全部块（大图省数百 MB 对象开销）
+            raw = np.asarray(c0['blocks'], dtype=np.float64) * np.asarray(qz, dtype=np.float64)
+            nat = np.empty_like(raw)
+            nat[:, ZIG] = raw
+            src_blocks = nat.reshape(-1, 8, 8)
             if verbose:
                 print(f"DCT 来源: 源 JPEG 系数 ({len(src_blocks)} blocks)")
     except Exception:
