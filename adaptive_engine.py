@@ -579,7 +579,7 @@ def recalc_chroma_aqf(aqf: float, max_aqf: float, satM: float, lmc: int) -> floa
 
 _OWN_MARKER = b"Optimized by DCT-VisuLoss"
 # 已知优化工具的 COM 标记指纹（只存哈希，源码不出现对方品牌字样）
-_KNOWN_MARKER_SHA256 = {"387906948796345a985a1cbb0900870f288a37346a1ce9acf09287b0d7f266ac"}
+_KNOWN_MARKER_PREFIX_SHA256 = {"352e839912d07302553c7dc0d98b589892a408e6237d6e63ed51996bd837ceae"}  # 前缀 22 字节指纹（标记带版本号后缀）
 
 def _has_optimized_marker(path) -> bool:
     """扫 JPEG 头部 COM 段：自有标记或已知优化工具标记命中即已优化。"""
@@ -604,7 +604,7 @@ def _has_optimized_marker(path) -> bool:
         seglen = (data[i + 2] << 8) | data[i + 3]
         if marker == 0xFE:  # COM
             seg = data[i + 4:i + 2 + seglen]
-            if seg == _OWN_MARKER or hashlib.sha256(seg).hexdigest() in _KNOWN_MARKER_SHA256:
+            if seg == _OWN_MARKER or hashlib.sha256(seg[:22]).hexdigest() in _KNOWN_MARKER_PREFIX_SHA256:
                 return True
         i += 2 + seglen
     return False
