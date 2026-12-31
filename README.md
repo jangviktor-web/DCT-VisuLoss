@@ -1,7 +1,7 @@
 # DCT VisuLoss
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.0.0-blue?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/Version-2.0.1-blue?style=flat-square" alt="version">
   <img src="https://img.shields.io/badge/Python-3.8+-green?style=flat-square" alt="python">
   <img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/Platform-Windows-lightgrey?style=flat-square" alt="platform">
