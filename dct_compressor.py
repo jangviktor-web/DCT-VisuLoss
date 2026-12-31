@@ -295,7 +295,7 @@ class DCTCompressor:
                 _icc = _im.info.get('icc_profile')
                 _exif = ImageOps.exif_transpose(_im).getexif().tobytes() or None
         result = adaptive_engine.compress_image(
-            input_path, output_path, quality=int(tier),
+            input_path, output_path, quality=tier,
             subsampling=subsampling,
             skip_highly_compressed=skip_highly_compressed,
             exif=_exif, icc_profile=_icc)
@@ -1105,14 +1105,14 @@ def cli_compress(args):
     tier = 0
     if '--tier' in args:
         i = args.index('--tier')
-        tier = int(args[i + 1]) if i + 1 < len(args) else 0
+        tier = float(args[i + 1]) if i + 1 < len(args) else 0.0
         args = args[:i] + args[i + 2:]
     args = [a for a in args if a not in ('--smart', '--heatmap')]
 
     input_path = args[0] if args else None
     if not input_path or not os.path.exists(input_path):
         print("用法: python dct_compressor.py <图片路径> [质量(1-100)] [输出路径]")
-        print("      python dct_compressor.py --smart [--tier 0|1|2] [--heatmap] <图片路径> [输出路径]")
+        print("      python dct_compressor.py --smart [--tier 0-2] [--heatmap] <图片路径> [输出路径]")
         print("示例: python dct_compressor.py photo.jpg 75 output.jpg")
         print("      python dct_compressor.py --smart photo.jpg output.jpg")
         return
