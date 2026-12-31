@@ -337,38 +337,30 @@ function fdctBlocks(plane, pw, ph) {
 
 // ---------- 最优 Huffman + baseline 写入 ----------
 function optimalTable(freqIn) {
+  // 限长 16 的最优 Huffman 表（package-merge），伪符号保证全 1 码不出现
   const freq = Array.from(freqIn).concat([1]);
-  const n = freq.length;
-  const codesize = new Array(n).fill(0);
-  const others = new Array(n).fill(-1);
-  for (;;) {
-    let v1 = -1, m1 = null;
-    for (let i = 0; i < n; i++) if (freq[i] && (m1 === null || freq[i] <= m1)) { m1 = freq[i]; v1 = i; }
-    let v2 = -1, m2 = null;
-    for (let i = 0; i < n; i++) if (freq[i] && i !== v1 && (m2 === null || freq[i] <= m2)) { m2 = freq[i]; v2 = i; }
-    if (v2 === -1) break;
-    freq[v1] += freq[v2]; freq[v2] = 0;
-    codesize[v1]++;
-    while (others[v1] !== -1) { v1 = others[v1]; codesize[v1]++; }
-    others[v1] = v2;
-    codesize[v2]++;
-    while (others[v2] !== -1) { v2 = others[v2]; codesize[v2]++; }
+  const syms = [];
+  for (let i = 0; i < freq.length; i++) if (freq[i] > 0) syms.push(i);
+  if (syms.length === 1) return { counts: [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0], symbols: syms.slice(0,1) };
+  const leaves = syms.map(i => [freq[i], [i]]).sort((a,b)=>a[0]-b[0]);
+  let cur = leaves;
+  for (let level = 0; level < 15; level++) {
+    const packages = [];
+    for (let k = 0; k + 1 < cur.length; k += 2)
+      packages.push([cur[k][0] + cur[k+1][0], cur[k][1].concat(cur[k+1][1])]);
+    cur = packages.concat(leaves).sort((a,b)=>a[0]-b[0]);
   }
-  const bits = new Array(33).fill(0);
-  for (let i = 0; i < n; i++) if (codesize[i]) bits[codesize[i]]++;
-  for (let length = 32; length > 16; length--) {
-    while (bits[length] > 0) {
-      let j = length - 1;
-      while (bits[j] === 0) j--;
-      bits[length] -= 2; bits[length - 1]++; bits[j + 1] += 2; bits[j]--;
-    }
-  }
-  for (let length = 16; length > 0; length--) if (bits[length] > 0) { bits[length]--; break; }
-  const counts = bits.slice(1, 17);
-  let symbols = [];
+  const lengths = {};
+  for (const i of syms) lengths[i] = 0;
+  for (const [, group] of cur.slice(0, 2 * syms.length - 2))
+    for (const i of group) lengths[i]++;
+  delete lengths[freq.length - 1];
+  const counts = new Array(16).fill(0);
+  for (const i in lengths) counts[Math.min(lengths[i],16)-1]++;
+  const symbols = [];
   for (let length = 1; length <= 16; length++)
-    for (let i = 0; i < n - 1; i++) if (codesize[i] === length) symbols.push(i);
-  symbols = symbols.slice(0, counts.reduce((a, b) => a + b, 0));
+    for (const i of Object.keys(lengths).map(Number).sort((a,b)=>a-b))
+      if (lengths[i] === length) symbols.push(i);
   return { counts, symbols };
 }
 
