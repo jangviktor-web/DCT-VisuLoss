@@ -362,7 +362,7 @@ class CompressWorker(QThread):
                 with _Im.open(_src) as _im:
                     max_mp = max(max_mp, _im.width * _im.height / 1e6)
             if max_mp > 20:
-                workers = 1
+                workers = min(workers, 2)
             elif max_mp > 8:
                 workers = min(workers, 2)
         except Exception:
