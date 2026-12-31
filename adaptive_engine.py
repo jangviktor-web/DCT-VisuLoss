@@ -18,6 +18,13 @@ import math
 import sys
 
 import numpy as np
+
+try:
+    from native_kernels import HAVE_NUMBA as _HAVE_NUMBA, eval_region_native as _eval_native
+except Exception:
+    _HAVE_NUMBA = False
+    _eval_native = None
+_M8_CONTIG = None
 from PIL import Image, ImageOps
 
 # =====================================================================
@@ -122,6 +129,7 @@ def _dct_matrix() -> np.ndarray:
 
 
 M8 = _dct_matrix()
+_M8_CONTIG = np.ascontiguousarray(M8, dtype=np.float64)
 
 
 def fdct(block: np.ndarray) -> np.ndarray:
@@ -463,22 +471,21 @@ def _eval_region(orig, blocks, q_src, aqf, min_aqf, max_aqf, coef_plane=None, or
     alpha = set_calc_qmat_weight(aqf, min_aqf, max_aqf)
     q_new = calc_quant_mat(aqf, alpha, q_src, STD_LUMA)
     # 可选原生内核：公式一致，装了 numba 才走
-    try:
-        from native_kernels import HAVE_NUMBA, eval_region_native
-        if HAVE_NUMBA and orig.shape[0] % 8 == 0 and orig.shape[1] % 8 == 0:
+    if _HAVE_NUMBA and orig.shape[0] % 8 == 0 and orig.shape[1] % 8 == 0:
+        try:
             if coef_plane is None:
                 coef_plane = _coef_plane(blocks, orig.shape[0], orig.shape[1])
             if orig_means is None:
                 orig_means = _block_means_4(orig)
-            return eval_region_native(
+            return _eval_native(
                 np.ascontiguousarray(orig, dtype=np.float64),
                 np.ascontiguousarray(blocks, dtype=np.float64).reshape(-1, 8, 8),
                 np.asarray(q_new, dtype=np.float64).reshape(8, 8),
                 np.ascontiguousarray(coef_plane, dtype=np.int64),
                 np.ascontiguousarray(orig_means, dtype=np.float64),
-                np.ascontiguousarray(M8, dtype=np.float64))
-    except Exception:
-        pass
+                _M8_CONTIG)
+        except Exception:
+            pass
     qc, _ = _quantize_plane(blocks, q_new)
     h, w = orig.shape
     recon = _reconstruct(qc, q_new, h, w)
